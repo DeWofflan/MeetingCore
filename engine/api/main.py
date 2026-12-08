@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from engine.api.preflight import PreflightChecker, PreflightReport
+from engine.api.routes_analysis import create_analysis_router
 from engine.api.routes_jobs import create_jobs_router
 from engine.api.routes_speakers import create_speakers_router
 from engine.audio.recorder import DualTrackRecorder
@@ -115,6 +116,13 @@ def create_app(
         create_speakers_router(
             store=speaker_store,
             model_cache_dir=resolved_workspace / "models" / "ecapa_tdnn",
+        )
+    )
+    application.include_router(
+        create_analysis_router(
+            store=job_store,
+            workspace_dir=resolved_workspace,
+            protocols_dir=project_root / "protocols",
         )
     )
 

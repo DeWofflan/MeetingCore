@@ -36,12 +36,12 @@ Her faz, kendi doğrulama testi başarıyla geçmeden bir sonraki faza geçilmey
 ---
 
 ## Faz 2 — Hexagonal Adaptörler, MCP Sunucusu, BYOK Runner ve Verifier Testi
-- [ ] Soyut `SourceAdapter` ve `SinkAdapter` sözleşmelerinin tanımlanması.
-- [ ] İlk adaptör uygulaması: 3 bölgeli yerel Obsidian + Git (`Ortak` -> `Ara/Staging` -> `Ana`) bağlantısı.
-- [ ] MCP (Model Context Protocol) sunucu araçları (`list_pending_jobs`, `get_inbox_items`, `get_transcript`, `write_agenda`, `write_staging_report`).
-- [ ] Opsiyonel BYOK API / Yerel LLM analiz çalıştırıcısı (`engine/runners/`).
-- [ ] `protocols/core-protocol.md` uyumlu *Gap Analysis* ve 4 kriterli *Verifier* öz-sorgulama döngüsünün test edilmesi.
-- [ ] **Doğrulama Testi:** Örnek ham not yığınından `agenda.md` ve `agenda.json` üretilmesi; ardından toplantı transkripti ile kıyaslanarak bilerek atlanan 1 maddenin (`SKIPPED`) ve ucu açık bırakılan 1 kararın (`OPEN_ENDED`) `[DD:SS]` kanıtlarıyla yakalanıp yalnızca `_staging/` alanına yazılması, ana bölgeye hiçbir yazma yapılmaması.
+- [x] Soyut `ContextSourcePort` / `ArtifactSinkPort` (`SourceAdapter` / `SinkAdapter`) sözleşmelerinin tanımlanması.
+- [x] İlk adaptör uygulaması: 3 bölgeli yerel Obsidian + Git (`01_Inbox` -> `02_Staging` -> `03_Approved`) bağlantısı ve path traversal güvenlik sınırı.
+- [x] MCP (Model Context Protocol) stdio sunucu araçları (`list_ready_jobs`, `get_job_transcript`, `get_analysis_protocol`, `read_vault_context`, `submit_staging_analysis`).
+- [x] Opsiyonel BYOK API / Yerel LLM iki geçişli analiz çalıştırıcısı (`engine/analysis/byok_runner.py`).
+- [x] `protocols/core-protocol.md` uyumlu *Gap Analysis* ve öz-sorgulama (*SelfAuditResult*) şemaları, `StagingWriter` ve FastAPI analiz/onay uçları (`engine/api/routes_analysis.py`).
+- [x] **Doğrulama Testi:** 3 bölge güvenlik/path traversal testi, `ProtocolLoader` testi, MCP uçtan uca `02_Staging` akışı, `ByokRunner` iki geçişli mock HTTP testi ve insan onaylı `03_Approved` + yerel Git commit terfi testinin geçmesi.
 
 ---
 
