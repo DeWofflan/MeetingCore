@@ -102,7 +102,7 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div>
-          <p className="eyebrow">MEETINGCORE · FAZ 3</p>
+          <p className="eyebrow">MEETINGCORE · v0.4</p>
           <h1>
             {activeTab === "preflight"
               ? "Preflight Self-Check & Sistem Durumu"

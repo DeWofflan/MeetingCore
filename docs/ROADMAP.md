@@ -53,8 +53,11 @@ Her faz, kendi doğrulama testi başarıyla geçmeden bir sonraki faza geçilmey
 
 ---
 
-## Faz 4 — Üretim Paketleme, OS Keychain ve Yeni Platform Adaptörleri
-- [ ] Tauri v2 üretim derlemesi ve kurulum paketi oluşturma.
-- [ ] OS Keychain (*Windows Credential Manager / macOS Keychain / Linux Secret Service*) üzerinden şifreli BYOK anahtar yönetimi.
-- [ ] Yeni `SourceAdapter` / `SinkAdapter` eklentileri: Discord, Slack, Notion ve Jira entegrasyonları.
-- [ ] **Doğrulama Testi:** Paketlenmiş uygulamanın temiz ortamda kurulup açılması, anahtarın işletim sistemi kasasında güvenli saklanması ve yeni bir adaptörün çekirdek motor koduna dokunulmadan devreye alınabilmesi.
+## Faz 4 — LAN Güvenlik Sertleştirmesi, OS Keychain, Sistem Tepsisi ve Üretim Paketleme
+- [x] `LocalhostOnlyMiddleware` ile LAN güvenlik sertleştirmesi (LAN üzerinden yalnızca PIN korumalı `/remote`, `/remote/*`, `/api/remote/*` ve `/ws/status` erişimi; tüm masaüstü/yönetim uçlarına `403 Forbidden`).
+- [x] OS Keychain (*Windows Credential Manager*) üzerinden şifreli BYOK API anahtar yönetimi (`save_secret`, `get_secret`, `delete_secret` Tauri komutları ve tarayıcı modu bellek içi fallback).
+- [x] Tauri v2 yerleşik Sistem Tepsisi (*System Tray*: Göster/Gizle ve Çıkış) ile Job Object + sidecar temiz kapanış güvencesi.
+- [x] Tauri v2 üretim `.exe` derlemesi (`apps/desktop/src-tauri/target/release/meetingcore-desktop.exe`) ve kurulum/MCP dokümantasyonu (`README.md`).
+- [x] **Doğrulama Testi:** `test_phase4_security.py` LAN izolasyon testleri, tüm `pytest` test paketi, `npm run build` ve `cargo build --release` doğrulamasının hatasız geçmesi.
+
+> *Not:* İlerleyen sürümlerde çekirdek motor koduna dokunulmadan ek `ContextSourcePort` / `ArtifactSinkPort` adaptör eklentileri (Discord, Slack, Notion, Jira) eklenebilir.

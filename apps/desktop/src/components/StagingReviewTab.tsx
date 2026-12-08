@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { byokSecretKey, getSecret, isTauriRuntime } from "../keychain";
 import type {
   ByokSettings,
   GapCategory,
@@ -177,6 +178,18 @@ export default function StagingReviewTab({
     setErrorMessage(null);
     setInfoMessage(null);
     try {
+      let resolvedApiKey: string | null = byokSettings.apiKey.trim() || null;
+      if (!resolvedApiKey && byokSettings.provider !== "ollama" && isTauriRuntime()) {
+        try {
+          const stored = await getSecret(byokSecretKey(byokSettings.provider));
+          if (stored && stored.trim()) {
+            resolvedApiKey = stored.trim();
+          }
+        } catch {
+          // Fallback to null if keychain is unavailable
+        }
+      }
+
       const res = await fetch(`${engineUrl}/api/jobs/${job.id}/analyze`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -184,7 +197,7 @@ export default function StagingReviewTab({
           provider: byokSettings.provider,
           model: byokSettings.model.trim() || "llama3.1",
           base_url: byokSettings.baseUrl.trim() || null,
-          api_key: byokSettings.apiKey.trim() || null,
+          api_key: resolvedApiKey,
           temperature: 0.1,
         }),
       });
@@ -333,7 +346,13 @@ export default function StagingReviewTab({
               </p>
               <p className="card-detail">
                 Uç nokta: {byokSettings.baseUrl || "Varsayılan"} · API Anahtarı:{" "}
-                {byokSettings.apiKey ? "Oturum belleğinde ayarlı" : "Ayarlı değil (Ollama için gerekmez)"}
+                {byokSettings.provider === "ollama"
+                  ? "Ollama için gerekmez"
+                  : isTauriRuntime()
+                    ? "OS Keychain üzerinden yönetiliyor"
+                    : byokSettings.apiKey
+                      ? "Oturum belleğinde ayarlı"
+                      : "Ayarlı değil"}
               </p>
             </div>
             <div className="btn-group">

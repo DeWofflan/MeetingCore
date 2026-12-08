@@ -1,4 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
+import {
+  byokSecretKey,
+  deleteSecret,
+  getSecret,
+  isTauriRuntime,
+  saveSecret,
+} from "../keychain";
 import type { ByokProvider, ByokSettings, RemoteInfo, VaultConfig } from "../types";
 
 interface SettingsRemoteTabProps {
@@ -34,8 +41,33 @@ export default function SettingsRemoteTab({
   const [remoteInfo, setRemoteInfo] = useState<RemoteInfo | null>(null);
   const [rotatingPin, setRotatingPin] = useState<boolean>(false);
 
+  const [keychainAvailable] = useState<boolean>(() => isTauriRuntime());
+  const [hasSavedKey, setHasSavedKey] = useState<boolean>(false);
+  const [keychainInput, setKeychainInput] = useState<string>("");
+  const [keychainBusy, setKeychainBusy] = useState<boolean>(false);
+
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [feedbackInfo, setFeedbackInfo] = useState<string | null>(null);
+
+  const refreshKeychainStatus = useCallback(
+    async (provider: ByokProvider) => {
+      if (!keychainAvailable || provider === "ollama") {
+        setHasSavedKey(false);
+        return;
+      }
+      try {
+        const existing = await getSecret(byokSecretKey(provider));
+        setHasSavedKey(Boolean(existing && existing.length > 0));
+      } catch {
+        setHasSavedKey(false);
+      }
+    },
+    [keychainAvailable],
+  );
+
+  useEffect(() => {
+    void refreshKeychainStatus(byokSettings.provider);
+  }, [byokSettings.provider, refreshKeychainStatus]);
 
   const loadSettingsData = useCallback(async () => {
     if (!engineUrl || !connected) return;
@@ -144,12 +176,59 @@ export default function SettingsRemoteTab({
         : provider === "openai_compatible"
           ? "https://api.openai.com/v1"
           : "";
+    setKeychainInput("");
     onChangeByokSettings({
       ...byokSettings,
       provider,
       model: defaultModel,
       baseUrl: defaultBaseUrl,
+      apiKey: keychainAvailable ? "" : byokSettings.apiKey,
     });
+  };
+
+  const handleSaveSecretToKeychain = async () => {
+    const trimmed = keychainInput.trim();
+    if (!trimmed) {
+      setFeedbackError("Kasaya kaydetmek için önce bir API anahtarı girin.");
+      return;
+    }
+    setKeychainBusy(true);
+    setFeedbackError(null);
+    setFeedbackInfo(null);
+    try {
+      await saveSecret(byokSecretKey(byokSettings.provider), trimmed);
+      setKeychainInput("");
+      setHasSavedKey(true);
+      onChangeByokSettings({ ...byokSettings, apiKey: "" });
+      setFeedbackInfo(
+        "API anahtarı işletim sistemi kasasına (OS Keychain) şifreli olarak kaydedildi.",
+      );
+    } catch (err) {
+      setFeedbackError(
+        err instanceof Error ? err.message : "API anahtarı kasaya kaydedilemedi.",
+      );
+    } finally {
+      setKeychainBusy(false);
+    }
+  };
+
+  const handleDeleteSecretFromKeychain = async () => {
+    setKeychainBusy(true);
+    setFeedbackError(null);
+    setFeedbackInfo(null);
+    try {
+      await deleteSecret(byokSecretKey(byokSettings.provider));
+      setKeychainInput("");
+      setHasSavedKey(false);
+      onChangeByokSettings({ ...byokSettings, apiKey: "" });
+      setFeedbackInfo("Kayıtlı API anahtarı işletim sistemi kasasından silindi.");
+    } catch (err) {
+      setFeedbackError(
+        err instanceof Error ? err.message : "API anahtarı kasadan silinemedi.",
+      );
+    } finally {
+      setKeychainBusy(false);
+    }
   };
 
   return (
@@ -289,11 +368,23 @@ export default function SettingsRemoteTab({
             <h2>BYOK / Yerel LLM Ayarları (Opsiyonel)</h2>
             <p className="muted" style={{ margin: "4px 0 0" }}>
               Harici MCP istemcisi yerine doğrudan tek tıkla iki geçişli analiz çalıştırmak için
-              kullanılır. API anahtarı yalnızca bu oturumun belleğinde tutulur; diske veya depo
-              dosyalarına yazılmaz.
+              kullanılır.{" "}
+              {keychainAvailable
+                ? "API anahtarı Windows Credential Manager (OS Keychain) içinde şifreli saklanır; asla düz metin dosyaya veya tarayıcı deposuna yazılmaz."
+                : "Tarayıcı önizleme modunda API anahtarı yalnızca bu oturumun belleğinde tutulur; diske veya localStorage'a yazılmaz."}
             </p>
           </div>
-          <span className="badge badge-muted">Bellek İçi Anahtar</span>
+          {keychainAvailable ? (
+            <span className={`badge ${hasSavedKey ? "badge-ok" : "badge-info"}`}>
+              {byokSettings.provider === "ollama"
+                ? "Anahtar Gerekmez"
+                : hasSavedKey
+                  ? "Kayıtlı Anahtar Var"
+                  : "OS Keychain Hazır"}
+            </span>
+          ) : (
+            <span className="badge badge-muted">Bellek İçi Anahtar</span>
+          )}
         </div>
 
         <div className="byok-grid">
@@ -334,22 +425,64 @@ export default function SettingsRemoteTab({
           </label>
 
           <label className="field">
-            <span>API Anahtarı (Yalnızca Oturum Belleği)</span>
-            <input
-              type="password"
-              autoComplete="off"
-              value={byokSettings.apiKey}
-              onChange={(e) =>
-                onChangeByokSettings({ ...byokSettings, apiKey: e.target.value })
-              }
-              placeholder={
-                byokSettings.provider === "ollama"
-                  ? "Yerel Ollama için boş bırakın"
-                  : "sk-... veya API anahtarınız"
-              }
-            />
+            <span>
+              {keychainAvailable
+                ? "API Anahtarı (OS Keychain)"
+                : "API Anahtarı (Yalnızca Oturum Belleği)"}
+            </span>
+            {keychainAvailable ? (
+              <input
+                type="password"
+                autoComplete="off"
+                disabled={byokSettings.provider === "ollama" || keychainBusy}
+                value={keychainInput}
+                onChange={(e) => setKeychainInput(e.target.value)}
+                placeholder={
+                  byokSettings.provider === "ollama"
+                    ? "Yerel Ollama için anahtar gerekmez"
+                    : hasSavedKey
+                      ? "Kasada kayıtlı anahtar var (değiştirmek için yenisini girin)"
+                      : "sk-... veya API anahtarınız"
+                }
+              />
+            ) : (
+              <input
+                type="password"
+                autoComplete="off"
+                value={byokSettings.apiKey}
+                onChange={(e) =>
+                  onChangeByokSettings({ ...byokSettings, apiKey: e.target.value })
+                }
+                placeholder={
+                  byokSettings.provider === "ollama"
+                    ? "Yerel Ollama için boş bırakın"
+                    : "sk-... veya API anahtarınız"
+                }
+              />
+            )}
           </label>
         </div>
+
+        {keychainAvailable && byokSettings.provider !== "ollama" && (
+          <div className="btn-group" style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={keychainBusy || !keychainInput.trim()}
+              onClick={() => void handleSaveSecretToKeychain()}
+            >
+              {keychainBusy ? "İşleniyor..." : "Kasaya Kaydet"}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={keychainBusy || !hasSavedKey}
+              onClick={() => void handleDeleteSecretFromKeychain()}
+            >
+              Kasadan Sil
+            </button>
+          </div>
+        )}
       </section>
     </main>
   );

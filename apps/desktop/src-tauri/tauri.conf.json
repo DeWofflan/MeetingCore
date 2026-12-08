@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "MeetingCore — Preflight & Sistem Durumu",
+        "title": "MeetingCore",
         "width": 1040,
         "height": 740,
         "minWidth": 820,

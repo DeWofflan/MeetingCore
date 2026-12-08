@@ -2,6 +2,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, State, WindowEvent};
 
 #[cfg(target_os = "windows")]
@@ -111,6 +113,7 @@ mod win_job {
 }
 
 const DEFAULT_PORT: u16 = 8765;
+const KEYCHAIN_SERVICE: &str = "org.meetingcore.desktop";
 
 struct ManagedEngine {
     url: String,
@@ -172,6 +175,61 @@ fn get_engine_url(state: State<'_, EngineState>) -> String {
         .lock()
         .map(|guard| guard.url.clone())
         .unwrap_or_else(|_| format!("http://127.0.0.1:{DEFAULT_PORT}"))
+}
+
+#[tauri::command]
+fn save_secret(key: String, value: String) -> Result<(), String> {
+    let trimmed_key = key.trim();
+    if trimmed_key.is_empty() {
+        return Err("Anahtar adı boş olamaz.".to_string());
+    }
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, trimmed_key)
+        .map_err(|e| format!("OS Keychain girişi oluşturulamadı: {e}"))?;
+    entry
+        .set_password(&value)
+        .map_err(|e| format!("Anahtar OS Keychain kasasına kaydedilemedi: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_secret(key: String) -> Result<Option<String>, String> {
+    let trimmed_key = key.trim();
+    if trimmed_key.is_empty() {
+        return Ok(None);
+    }
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, trimmed_key)
+        .map_err(|e| format!("OS Keychain girişi açılamadı: {e}"))?;
+    match entry.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!("Anahtar OS Keychain kasasından okunamadı: {e}")),
+    }
+}
+
+#[tauri::command]
+fn delete_secret(key: String) -> Result<(), String> {
+    let trimmed_key = key.trim();
+    if trimmed_key.is_empty() {
+        return Ok(());
+    }
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, trimmed_key)
+        .map_err(|e| format!("OS Keychain girişi açılamadı: {e}"))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("Anahtar OS Keychain kasasından silinemedi: {e}")),
+    }
+}
+
+fn toggle_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }
 }
 
 fn select_available_port() -> u16 {
@@ -281,7 +339,49 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(engine_state)
-        .invoke_handler(tauri::generate_handler![get_engine_url])
+        .setup(|app| {
+            let toggle_item =
+                MenuItem::with_id(app, "toggle", "Göster / Gizle", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&toggle_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("meetingcore-tray")
+                .tooltip("MeetingCore")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                    "toggle" => toggle_main_window(app_handle),
+                    "quit" => {
+                        let state = app_handle.state::<EngineState>();
+                        state.shutdown();
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+
+            tray_builder.build(app)?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_engine_url,
+            save_secret,
+            get_secret,
+            delete_secret
+        ])
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
                 let state = window.state::<EngineState>();

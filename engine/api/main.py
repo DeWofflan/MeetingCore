@@ -10,11 +10,17 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from engine.api.preflight import PreflightChecker, PreflightReport
 from engine.api.routes_analysis import create_analysis_router
 from engine.api.routes_jobs import create_jobs_router
-from engine.api.routes_remote import RemotePinManager, create_remote_router
+from engine.api.routes_remote import (
+    RemotePinManager,
+    create_remote_router,
+    is_localhost_host,
+)
 from engine.api.routes_speakers import create_speakers_router
 from engine.audio.recorder import DualTrackRecorder
 from engine.audio.voiceprint import SpeakerProfileStore
@@ -31,6 +37,48 @@ ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]
+
+
+def _is_lan_allowed_path(path: str) -> bool:
+    """Return True for endpoints intentionally exposed to PIN-protected LAN clients."""
+    return (
+        path == "/remote"
+        or path.startswith("/remote/")
+        or path.startswith("/api/remote/")
+        or path == "/ws/status"
+    )
+
+
+class LocalhostOnlyMiddleware:
+    """Restrict desktop/admin API endpoints to localhost when listening on 0.0.0.0."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        client_host = client[0] if client else None
+        path = scope.get("path", "")
+
+        if not is_localhost_host(client_host) and not _is_lan_allowed_path(path):
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 4403})
+                return
+            response = JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "Bu uç nokta yalnızca yerel makineden (localhost) erişilebilir."
+                },
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
 
 
 def create_app(
@@ -73,7 +121,7 @@ def create_app(
 
     application = FastAPI(
         title="MeetingCore Engine",
-        version="0.3.0",
+        version="0.4.0",
         description="Deterministic local-first core engine for MeetingCore.",
         lifespan=lifespan,
     )
@@ -92,6 +140,7 @@ def create_app(
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
+    application.add_middleware(LocalhostOnlyMiddleware)
 
     @application.get("/health")
     def health() -> dict[str, Any]:
