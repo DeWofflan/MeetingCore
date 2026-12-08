@@ -10,6 +10,7 @@ protocols/domain-profile.md
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 venv/
 .venv/
 *.db
@@ -19,6 +20,7 @@ venv/
 node_modules/
 dist/
 target/
+src-tauri/gen/schemas/
 
 # Audio recordings & media
 *.wav

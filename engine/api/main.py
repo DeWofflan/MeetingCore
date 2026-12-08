@@ -1,0 +1,109 @@
+"""FastAPI entry point for the MeetingCore deterministic core engine."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from engine.api.preflight import PreflightChecker, PreflightReport
+from engine.api.routes_jobs import create_jobs_router
+from engine.audio.recorder import DualTrackRecorder
+from engine.queue.pipeline import AudioPipeline
+from engine.queue.store import JobStore
+from engine.queue.worker import JobWorker
+
+ALLOWED_ORIGINS = [
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+
+def create_app(
+    *,
+    workspace_dir: Path | None = None,
+    pipeline: AudioPipeline | None = None,
+    start_worker: bool = True,
+) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    project_root = Path(__file__).resolve().parents[2]
+    resolved_workspace = Path(workspace_dir) if workspace_dir else (project_root / "workspace_data")
+    recordings_root = resolved_workspace / "recordings"
+    db_path = resolved_workspace / "meetingcore.db"
+
+    job_store = JobStore(db_path=db_path)
+    job_worker = JobWorker(store=job_store, pipeline=pipeline)
+    recorder = DualTrackRecorder(
+        store=job_store,
+        worker=job_worker,
+        recordings_root=recordings_root,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        job_store.recover_interrupted_jobs()
+        if start_worker:
+            job_worker.start()
+        try:
+            yield
+        finally:
+            recorder.shutdown()
+            job_worker.stop()
+
+    application = FastAPI(
+        title="MeetingCore Engine",
+        version="0.2.0",
+        description="Deterministic local-first core engine for MeetingCore.",
+        lifespan=lifespan,
+    )
+
+    application.state.workspace_dir = resolved_workspace
+    application.state.job_store = job_store
+    application.state.job_worker = job_worker
+    application.state.recorder = recorder
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=ALLOWED_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["*"],
+    )
+
+    @application.get("/health")
+    def health() -> dict[str, Any]:
+        """Lightweight liveness probe for desktop sidecar supervision."""
+        return {
+            "status": "ok",
+            "service": "meetingcore-engine",
+            "pid": os.getpid(),
+        }
+
+    @application.get("/api/preflight", response_model=PreflightReport)
+    def preflight() -> PreflightReport:
+        """Run startup self-check and return hardware/environment diagnostics."""
+        return PreflightChecker(workspace_dir=resolved_workspace).run()
+
+    application.include_router(
+        create_jobs_router(
+            store=job_store,
+            worker=job_worker,
+            recorder=recorder,
+            recordings_root=recordings_root,
+        )
+    )
+
+    return application
+
+
+app = create_app()

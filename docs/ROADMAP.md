@@ -13,22 +13,22 @@ Her faz, kendi doğrulama testi başarıyla geçmeden bir sonraki faza geçilmey
 ---
 
 ## Faz 0.5 — Geliştirme Ortamı, Tauri/Python Sidecar ve Preflight Dikey Dilimi
-- [ ] Geliştirme ortamı kurulumu ve sürüm doğrulaması:
+- [x] Geliştirme ortamı kurulumu ve sürüm doğrulaması:
   - Python `3.11` veya `3.12`
   - Node.js LTS
   - Rust (`rustup`) + Visual Studio C++ Build Tools (Windows)
   - `FFmpeg` (PATH erişimi)
   - NVIDIA CUDA / cuDNN (GPU mevcutsa)
-- [ ] Tauri v2 + React/TypeScript masaüstü kabuğunun başlatılması ve Python FastAPI *sidecar* sürecini otomatik açıp temiz biçimde kapatması.
-- [ ] `Preflight Self-Check` ve `HardwareProfiler` modüllerinin temel uçtan uca entegrasyonu.
-- [ ] **Doğrulama Testi:** Tauri penceresi açıldığında Python motoru yanıt verir, `Preflight Self-Check` (Python/FFmpeg/CUDA/VRAM/izinler) ve `HardwareProfiler` profilini (ör. `Seviye 1 — 4 GB VRAM / Ardışık Yükleme`) arayüze basar; pencere kapatıldığında hiçbir yetim Python süreci kalmaz.
+- [x] Tauri v2 + React/TypeScript masaüstü kabuğunun başlatılması ve Python FastAPI *sidecar* sürecini otomatik açıp temiz biçimde kapatması.
+- [x] `Preflight Self-Check` ve `HardwareProfiler` modüllerinin temel uçtan uca entegrasyonu.
+- [x] **Doğrulama Testi:** Tauri penceresi açıldığında Python motoru yanıt verir, `Preflight Self-Check` (Python/FFmpeg/CUDA/VRAM/izinler) ve `HardwareProfiler` profilini (ör. `Seviye 1 — 4 GB VRAM / Ardışık Yükleme`) arayüze basar; pencere kapatıldığında hiçbir yetim Python süreci kalmaz.
 
 ---
 
 ## Faz 1 — Çift Kanal Ses Kaydı, İş Kuyruğu ve Ardışık Ses Motoru
-- [ ] Çift kanallı canlı ses kaydı (Oda Mikrofonu + WASAPI Loopback) ve veri kaybına dayanıklı parçalı (*chunked*) disk kaydı.
-- [ ] Harici ses dosyası (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`) yükleme ve kuyruğa ekleme ucu.
-- [ ] SQLite kalıcı iş kuyruğu (`RECORDING` -> `PAUSED` -> `QUEUED` -> `PROCESSING_AUDIO` -> `READY_FOR_AGENT` -> `ANALYZING` -> `STAGING_READY` / `CANCELLED`) ve güvenli durdurma mekanizması.
+- [x] Çift kanallı canlı ses kaydı (Oda Mikrofonu + WASAPI Loopback) ve veri kaybına dayanıklı parçalı (*chunked*) disk kaydı.
+- [x] Harici ses dosyası (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`) yükleme ve kuyruğa ekleme ucu.
+- [x] SQLite kalıcı iş kuyruğu (`RECORDING` -> `PAUSED` -> `QUEUED` -> `PROCESSING_AUDIO` -> `READY_FOR_AGENT` -> `ANALYZING` -> `STAGING_READY` / `CANCELLED`) ve güvenli durdurma mekanizması.
 - [ ] Ekip üyesi ses profili kaydetme (*Voiceprint Enrollment*).
 - [ ] Ardışık yüklemeli ses işleme hattı: `Silero VAD` (CPU) -> `WhisperX / faster-whisper` (GPU + bellek temizliği) -> `ECAPA-TDNN` konuşmacı eşleştirme (GPU + bellek temizliği).
 - [ ] **Doğrulama Testi:** 2 dakikalık örnek bir Türkçe konuşma kaydının 4 GB VRAM sınırını aşmadan işlenip en az iki konuşmacıyı doğru isimle etiketleyen `transcript.json` üretmesi; işlem ortasında "Durdur" komutunun alt süreci temiz kapatıp ham ses dosyasını koruması.
