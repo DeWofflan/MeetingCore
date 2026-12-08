@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import RecordQueueTab from "./components/RecordQueueTab";
+import SettingsRemoteTab from "./components/SettingsRemoteTab";
+import StagingReviewTab from "./components/StagingReviewTab";
 import VoiceprintsTab from "./components/VoiceprintsTab";
-import type { CheckStatus, PreflightReport } from "./types";
+import type { ByokSettings, CheckStatus, PreflightReport } from "./types";
 
 const DEFAULT_ENGINE_URL = "http://127.0.0.1:8765";
 
-type ActiveTab = "preflight" | "record-queue" | "voiceprints";
+type ActiveTab =
+  | "preflight"
+  | "record-queue"
+  | "staging-review"
+  | "voiceprints"
+  | "settings";
 
 function statusLabel(status: CheckStatus): string {
   switch (status) {
@@ -38,6 +45,12 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [report, setReport] = useState<PreflightReport | null>(null);
+  const [byokSettings, setByokSettings] = useState<ByokSettings>({
+    provider: "ollama",
+    model: "llama3.1",
+    baseUrl: "http://127.0.0.1:11434",
+    apiKey: "",
+  });
 
   const runPreflight = useCallback(
     async (targetUrl?: string) => {
@@ -89,13 +102,17 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div>
-          <p className="eyebrow">MEETINGCORE · FAZ 1B</p>
+          <p className="eyebrow">MEETINGCORE · FAZ 3</p>
           <h1>
             {activeTab === "preflight"
               ? "Preflight Self-Check & Sistem Durumu"
               : activeTab === "voiceprints"
                 ? "Ses Profilleri (Voiceprints)"
-                : "Kayıt & İş Kuyruğu"}
+                : activeTab === "staging-review"
+                  ? "Taslak & Gap Onay İncelemesi"
+                  : activeTab === "settings"
+                    ? "Ayarlar & Mobil LAN Kumanda"
+                    : "Kayıt & İş Kuyruğu"}
           </h1>
         </div>
         <div className="topbar-actions">
@@ -125,17 +142,31 @@ export default function App() {
         </button>
         <button
           type="button"
+          className={`tab-btn ${activeTab === "staging-review" ? "tab-btn-active" : ""}`}
+          onClick={() => setActiveTab("staging-review")}
+        >
+          Taslak &amp; Onay
+        </button>
+        <button
+          type="button"
           className={`tab-btn ${activeTab === "voiceprints" ? "tab-btn-active" : ""}`}
           onClick={() => setActiveTab("voiceprints")}
         >
-          Ses Profilleri (Voiceprints)
+          Ses Profilleri
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "settings" ? "tab-btn-active" : ""}`}
+          onClick={() => setActiveTab("settings")}
+        >
+          Ayarlar &amp; Mobil Kumanda
         </button>
         <button
           type="button"
           className={`tab-btn ${activeTab === "preflight" ? "tab-btn-active" : ""}`}
           onClick={() => setActiveTab("preflight")}
         >
-          Sistem Durumu (Preflight)
+          Sistem Durumu
         </button>
       </nav>
 
@@ -147,8 +178,22 @@ export default function App() {
 
       {activeTab === "record-queue" ? (
         <RecordQueueTab engineUrl={engineUrl} connected={connected} />
+      ) : activeTab === "staging-review" ? (
+        <StagingReviewTab
+          engineUrl={engineUrl}
+          connected={connected}
+          byokSettings={byokSettings}
+          onOpenSettings={() => setActiveTab("settings")}
+        />
       ) : activeTab === "voiceprints" ? (
         <VoiceprintsTab engineUrl={engineUrl} connected={connected} />
+      ) : activeTab === "settings" ? (
+        <SettingsRemoteTab
+          engineUrl={engineUrl}
+          connected={connected}
+          byokSettings={byokSettings}
+          onChangeByokSettings={setByokSettings}
+        />
       ) : (
         <>
           {!report && !errorMessage && (

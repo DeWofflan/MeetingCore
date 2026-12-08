@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from engine.api.preflight import PreflightChecker, PreflightReport
 from engine.api.routes_analysis import create_analysis_router
 from engine.api.routes_jobs import create_jobs_router
+from engine.api.routes_remote import RemotePinManager, create_remote_router
 from engine.api.routes_speakers import create_speakers_router
 from engine.audio.recorder import DualTrackRecorder
 from engine.audio.voiceprint import SpeakerProfileStore
@@ -56,6 +57,8 @@ def create_app(
         worker=job_worker,
         recordings_root=recordings_root,
     )
+    pin_manager = RemotePinManager()
+    static_remote_dir = project_root / "engine" / "static" / "remote"
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -70,7 +73,7 @@ def create_app(
 
     application = FastAPI(
         title="MeetingCore Engine",
-        version="0.2.0",
+        version="0.3.0",
         description="Deterministic local-first core engine for MeetingCore.",
         lifespan=lifespan,
     )
@@ -80,6 +83,7 @@ def create_app(
     application.state.speaker_store = speaker_store
     application.state.job_worker = job_worker
     application.state.recorder = recorder
+    application.state.pin_manager = pin_manager
 
     application.add_middleware(
         CORSMiddleware,
@@ -123,6 +127,16 @@ def create_app(
             store=job_store,
             workspace_dir=resolved_workspace,
             protocols_dir=project_root / "protocols",
+        )
+    )
+    application.include_router(
+        create_remote_router(
+            store=job_store,
+            worker=job_worker,
+            recorder=recorder,
+            recordings_root=recordings_root,
+            pin_manager=pin_manager,
+            static_remote_dir=static_remote_dir,
         )
     )
 

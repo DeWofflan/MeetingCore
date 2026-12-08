@@ -14,6 +14,7 @@ from engine.adapters.ports import VaultZone, ZoneSecurityError
 from engine.adapters.protocol_loader import ProtocolLoader
 from engine.analysis.schemas import GapItem, SelfAuditResult
 from engine.analysis.staging_writer import StagingWriter
+from engine.audio.bookmarks import load_job_bookmarks
 from engine.queue.models import JobStatus
 from engine.queue.store import JobStore
 
@@ -110,6 +111,7 @@ class MeetingCoreMcpService:
 
         raw = json.loads(transcript_path.read_text(encoding="utf-8"))
         formatted_text = format_transcript_lines(raw)
+        bookmarks = load_job_bookmarks(self.workspace_dir / "recordings", job_id)
         return {
             "job_id": job.id,
             "title": job.title,
@@ -118,6 +120,7 @@ class MeetingCoreMcpService:
             "duration_sec": raw.get("duration_sec", job.duration_sec),
             "formatted_transcript": formatted_text,
             "segments": raw.get("segments", []),
+            "bookmarks": bookmarks,
         }
 
     def get_analysis_protocol(self) -> dict[str, Any]:

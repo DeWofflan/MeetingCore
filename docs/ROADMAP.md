@@ -45,11 +45,11 @@ Her faz, kendi doğrulama testi başarıyla geçmeden bir sonraki faza geçilmey
 
 ---
 
-## Faz 3 — Masaüstü Kontrol Paneli ve Yerel Ağ (LAN) Mobil PWA Kumanda
-- [ ] Masaüstü kayıt, kuyruk, ses profili ve *Preflight* durumu yönetim ekranları.
-- [ ] Yerel ağda çalışan `/remote` mobil PWA kumanda arayüzü (WebSocket gerçek zamanlı senkronizasyon).
-- [ ] Toplantı sırasında gündem maddelerine dokunarak canlı zaman damgası (*Chapter Marker*) ekleme ve `markers.json` üretimi.
-- [ ] **Doğrulama Testi:** Aynı yerel ağdaki (Wi-Fi) mobil cihazdan PC'deki kaydı başlatıp duraklatmak, canlı gündem maddesine dokunarak `markers.json` içine doğru zaman damgasını kaydetmek.
+## Faz 3 — Masaüstü Kontrol Paneli, Taslak/Gap Onayı ve Yerel Ağ (LAN) Mobil PWA Kumanda
+- [x] Masaüstü kayıt, kuyruk, ses profili, *Preflight*, Taslak & Gap onay inceleme (`02_Staging` → `03_Approved`) ve Vault/BYOK ayar ekranları.
+- [x] PIN korumalı yerel ağda çalışan `/remote` mobil PWA kumanda arayüzü (WebSocket `/ws/status` gerçek zamanlı senkronizasyon ve mobil ses yükleme).
+- [x] Kayıt sırasında canlı yer imi (*Bookmark / Chapter Marker*) ekleme ve `bookmarks.json` üretimi.
+- [x] **Doğrulama Testi:** PIN doğrulama ve rotasyon testi, canlı yer imi (`bookmarks.json`) yazma/okuma ve MCP entegrasyon testi, `/ws/status` WebSocket durum yayını testi ve `/remote` PWA sunum testinin geçmesi.
 
 ---
 

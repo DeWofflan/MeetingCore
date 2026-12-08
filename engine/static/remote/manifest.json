@@ -1,0 +1,19 @@
+{
+  "name": "MeetingCore Remote",
+  "short_name": "MeetingCore",
+  "description": "Yerel ağ (LAN) mobil toplantı kayıt kumandası ve canlı işaretleyici",
+  "start_url": "/remote",
+  "scope": "/remote",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "/remote/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

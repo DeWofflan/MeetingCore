@@ -19,6 +19,7 @@ from engine.analysis.byok_runner import (
 )
 from engine.analysis.schemas import StagingAnalysisPayload
 from engine.analysis.staging_writer import StagingWriter
+from engine.audio.bookmarks import load_job_bookmarks
 from engine.mcp.server import format_transcript_lines
 from engine.queue.models import Job, JobStatus
 from engine.queue.store import JobStore
@@ -68,6 +69,16 @@ def create_analysis_router(
         try:
             raw_transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
             transcript_text = format_transcript_lines(raw_transcript)
+            bookmarks = load_job_bookmarks(workspace_dir / "recordings", job_id)
+            if bookmarks:
+                bm_lines = [
+                    f"- {b.get('timestamp_str', '[00:00]')} [{b.get('label', 'Not')}] {b.get('note', '')}".strip()
+                    for b in bookmarks
+                ]
+                transcript_text = (
+                    f"{transcript_text}\n\n## Canlı Yer İmleri (Bookmarks)\n"
+                    + "\n".join(bm_lines)
+                )
             protocol_bundle = protocol_loader.load()
             adapter = config_store.get_adapter()
             approved_docs = adapter.read_context(zone=VaultZone.APPROVED.value, max_items=10)

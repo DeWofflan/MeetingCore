@@ -126,3 +126,91 @@ export interface TranscriptDocument {
   model_used: string;
   segments: TranscriptSegment[];
 }
+
+export type GapSeverity = "low" | "medium" | "high" | "critical";
+export type GapCategory =
+  | "missing_owner"
+  | "missing_deadline"
+  | "unresolved_conflict"
+  | "ambiguous_decision"
+  | "missing_context";
+
+export interface GapItem {
+  category: GapCategory;
+  severity: GapSeverity;
+  description: string;
+  evidence_timestamp: string | null;
+  suggested_question: string;
+  related_agenda_id: string | null;
+}
+
+export interface SelfAuditCheck {
+  criterion: string;
+  passed: boolean;
+  details: string;
+}
+
+export interface SelfAuditResult {
+  passed: boolean;
+  checked_against_transcript: boolean;
+  checked_against_approved_context: boolean;
+  checks: SelfAuditCheck[];
+  gaps: GapItem[];
+  contradictions: string[];
+  warnings: string[];
+  revised_notes: string | null;
+}
+
+export interface StagingAnalysisPayload {
+  job_id: string;
+  summary_md: string;
+  tasks_md: string;
+  gaps_md: string;
+  gaps: GapItem[];
+  self_audit: SelfAuditResult | null;
+  files: Record<string, string>;
+}
+
+export interface PromotionResult {
+  job_id: string;
+  promoted_files: string[];
+  destination_dir: string;
+  git_committed: boolean;
+  git_commit_sha: string | null;
+  git_message: string | null;
+}
+
+export interface VaultConfig {
+  vault_path: string;
+  auto_git_commit: boolean;
+  zones: string[];
+}
+
+export type ByokProvider = "ollama" | "openai_compatible" | "gemini";
+
+export interface ByokSettings {
+  provider: ByokProvider;
+  model: string;
+  baseUrl: string;
+  /** Held strictly in React memory for the active session; never persisted. */
+  apiKey: string;
+}
+
+export interface RemoteInfo {
+  lan_ip: string;
+  port: number;
+  remote_url: string;
+  ws_url: string;
+  remote_pin: string;
+}
+
+export interface BookmarkItem {
+  id: string;
+  job_id: string;
+  timestamp_sec: number;
+  timestamp_str: string;
+  label: string;
+  note: string;
+  source: "desktop" | "remote";
+  created_at: string;
+}

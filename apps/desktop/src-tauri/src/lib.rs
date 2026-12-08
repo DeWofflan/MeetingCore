@@ -239,12 +239,13 @@ fn spawn_python_engine(port: u16) -> Option<Child> {
 
     let mut cmd = Command::new(python_bin);
     cmd.current_dir(&project_root)
+        .env("MEETINGCORE_PORT", port.to_string())
         .args([
             "-m",
             "uvicorn",
             "engine.api.main:app",
             "--host",
-            "127.0.0.1",
+            "0.0.0.0",
             "--port",
             &port.to_string(),
         ])
