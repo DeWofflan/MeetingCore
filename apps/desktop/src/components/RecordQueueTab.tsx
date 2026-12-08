@@ -4,6 +4,7 @@ import type {
   Job,
   JobStatus,
   RecorderStatus,
+  TranscriptDocument,
 } from "../types";
 
 interface RecordQueueTabProps {
@@ -104,7 +105,39 @@ export default function RecordQueueTab({
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [feedbackInfo, setFeedbackInfo] = useState<string | null>(null);
 
+  const [previewJob, setPreviewJob] = useState<Job | null>(null);
+  const [previewTranscript, setPreviewTranscript] = useState<TranscriptDocument | null>(null);
+  const [previewLoading, setPreviewLoading] = useState<boolean>(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const openTranscriptPreview = async (job: Job) => {
+    if (!engineUrl) return;
+    setPreviewJob(job);
+    setPreviewTranscript(null);
+    setPreviewError(null);
+    setPreviewLoading(true);
+    try {
+      const res = await fetch(`${engineUrl}/api/jobs/${job.id}/transcript`, {
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(await readErrorMessage(res));
+      setPreviewTranscript((await res.json()) as TranscriptDocument);
+    } catch (err) {
+      setPreviewError(
+        err instanceof Error ? err.message : "Transkript yüklenemedi.",
+      );
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const closeTranscriptPreview = () => {
+    setPreviewJob(null);
+    setPreviewTranscript(null);
+    setPreviewError(null);
+  };
 
   const loadDevices = useCallback(async () => {
     if (!engineUrl) return;
@@ -526,9 +559,19 @@ export default function RecordQueueTab({
                 job.status === "ANALYZING";
               const canDelete =
                 job.status !== "RECORDING" && job.status !== "PROCESSING_AUDIO";
+              const canViewTranscript =
+                job.status === "READY_FOR_AGENT" || job.status === "STAGING_READY";
 
               return (
-                <article key={job.id} className="job-item">
+                <article
+                  key={job.id}
+                  className={`job-item ${canViewTranscript ? "job-item-clickable" : ""}`}
+                  onClick={() => {
+                    if (canViewTranscript) {
+                      void openTranscriptPreview(job);
+                    }
+                  }}
+                >
                   <div className="job-top">
                     <div>
                       <div className="job-title-row">
@@ -546,7 +589,19 @@ export default function RecordQueueTab({
                       </p>
                     </div>
 
-                    <div className="btn-group">
+                    <div
+                      className="btn-group"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {canViewTranscript && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => void openTranscriptPreview(job)}
+                        >
+                          Transkripti Gör
+                        </button>
+                      )}
                       {canEnqueue && (
                         <button
                           type="button"
@@ -605,6 +660,80 @@ export default function RecordQueueTab({
           </div>
         )}
       </section>
+
+      {previewJob && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Transkript Önizleme"
+          onClick={closeTranscriptPreview}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h2>{previewJob.title}</h2>
+                {previewTranscript && (
+                  <p className="muted">
+                    Dil: {previewTranscript.language.toUpperCase()} · Süre:{" "}
+                    {formatDuration(previewTranscript.duration_sec)} · Model:{" "}
+                    {previewTranscript.model_used} ({previewTranscript.hardware_tier}) ·{" "}
+                    {previewTranscript.segments.length} segment
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={closeTranscriptPreview}
+              >
+                Kapat
+              </button>
+            </div>
+
+            <div className="modal-body">
+              {previewLoading && (
+                <div className="loading-card">
+                  <div className="spinner" />
+                  <p>Transkript yükleniyor...</p>
+                </div>
+              )}
+
+              {previewError && (
+                <div className="banner banner-error">
+                  <strong>Hata:</strong> {previewError}
+                </div>
+              )}
+
+              {previewTranscript && previewTranscript.segments.length === 0 && (
+                <div className="empty-state">
+                  Bu kayıtta konuşma segmenti tespit edilmedi.
+                </div>
+              )}
+
+              {previewTranscript && previewTranscript.segments.length > 0 && (
+                <div className="transcript-list">
+                  {previewTranscript.segments.map((seg, idx) => (
+                    <div key={`${seg.start}-${idx}`} className="transcript-row">
+                      <div className="transcript-meta">
+                        <span className="ts-chip">{seg.timestamp_str}</span>
+                        <span className="speaker-chip">{seg.speaker}</span>
+                        <span className="muted">
+                          {seg.channel}
+                          {seg.confidence > 0
+                            ? ` · %${Math.round(seg.confidence * 100)}`
+                            : ""}
+                        </span>
+                      </div>
+                      <p className="transcript-text">{seg.text}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

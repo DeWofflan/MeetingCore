@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
 import subprocess
 import sys
@@ -189,6 +190,70 @@ class PreflightChecker:
             detail=f"{mode_note} | Model: {hardware.recommended_whisper} ({hardware.compute_type})",
         )
 
+    def check_ai_engine(self) -> PreflightCheckItem:
+        """Verify local AI audio dependencies (PyTorch CUDA, faster-whisper, speechbrain)."""
+        has_torch = importlib.util.find_spec("torch") is not None
+        has_whisper = importlib.util.find_spec("faster_whisper") is not None
+        has_speechbrain = importlib.util.find_spec("speechbrain") is not None
+
+        missing: list[str] = []
+        if not has_torch:
+            missing.append("torch")
+        if not has_whisper:
+            missing.append("faster-whisper")
+        if not has_speechbrain:
+            missing.append("speechbrain")
+
+        if missing:
+            return PreflightCheckItem(
+                id="ai_engine",
+                label="AI Ses Motoru (VAD / STT / Voiceprint)",
+                status="warn",
+                summary=f"Eksik AI paketleri: {', '.join(missing)}",
+                detail="Yerel ardışık ses işleme hattı için requirements-ai.txt kurulmalıdır.",
+                remediation="AI bağımlılıklarını kurun: pip install -r engine/requirements-ai.txt",
+            )
+
+        cuda_available = False
+        torch_version = "unknown"
+        cuda_version: str | None = None
+        cuda_device: str | None = None
+        try:
+            import torch  # noqa: PLC0415
+
+            torch_version = str(getattr(torch, "__version__", "unknown"))
+            cuda_version = getattr(torch.version, "cuda", None)
+            cuda_available = bool(torch.cuda.is_available())
+            if cuda_available:
+                cuda_device = str(torch.cuda.get_device_name(0))
+        except Exception as exc:  # noqa: BLE001
+            return PreflightCheckItem(
+                id="ai_engine",
+                label="AI Ses Motoru (VAD / STT / Voiceprint)",
+                status="warn",
+                summary="PyTorch yüklenirken hata oluştu",
+                detail=str(exc),
+                remediation="PyTorch CUDA kurulumunu kontrol edin: pip install -r engine/requirements-ai.txt",
+            )
+
+        if cuda_available:
+            return PreflightCheckItem(
+                id="ai_engine",
+                label="AI Ses Motoru (VAD / STT / Voiceprint)",
+                status="ok",
+                summary=f"CUDA Aktif — PyTorch {torch_version}, faster-whisper ve speechbrain hazır",
+                detail=f"CUDA {cuda_version or '-'} | Cihaz: {cuda_device or 'NVIDIA GPU'}",
+            )
+
+        return PreflightCheckItem(
+            id="ai_engine",
+            label="AI Ses Motoru (VAD / STT / Voiceprint)",
+            status="warn",
+            summary=f"CPU Modu — PyTorch {torch_version}, faster-whisper ve speechbrain kurulu (CUDA kapalı)",
+            detail="torch.cuda.is_available() == False; işlemler CPU üzerinde daha yavaş çalışacaktır.",
+            remediation="NVIDIA GPU hızlandırması için CUDA destekli PyTorch wheel kurun (requirements-ai.txt).",
+        )
+
     def run(self) -> PreflightReport:
         """Execute all startup self-checks and assemble the report."""
         hardware = self.hardware_profiler.profile()
@@ -197,6 +262,7 @@ class PreflightChecker:
             self.check_ffmpeg(),
             self.check_workspace_permissions(),
             self.check_hardware(hardware),
+            self.check_ai_engine(),
         ]
 
         statuses = {item.status for item in checks}

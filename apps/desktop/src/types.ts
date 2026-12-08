@@ -97,3 +97,32 @@ export interface RecorderStatus {
   loopback_chunks: number;
   error: string | null;
 }
+
+export interface SpeakerProfile {
+  id: string;
+  name: string;
+  embedding_file: string;
+  sample_duration_sec: number;
+  sample_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TranscriptSegment {
+  start: number;
+  end: number;
+  timestamp_str: string;
+  speaker: string;
+  confidence: number;
+  channel: string;
+  text: string;
+}
+
+export interface TranscriptDocument {
+  job_id: string;
+  language: string;
+  duration_sec: number;
+  hardware_tier: string;
+  model_used: string;
+  segments: TranscriptSegment[];
+}

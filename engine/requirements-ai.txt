@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cu124
+
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
+faster-whisper>=1.1.0,<2.0.0
+speechbrain>=1.0.0,<2.0.0
+huggingface-hub>=0.24.0,<1.0.0
+numpy>=1.26.0,<3.0.0
+soundfile>=0.12.1,<1.0.0
+scipy>=1.13.0,<2.0.0

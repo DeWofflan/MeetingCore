@@ -104,7 +104,7 @@ def test_preflight_endpoint() -> None:
     payload = response.json()
     assert payload["status"] in {"ok", "warn", "error"}
     check_ids = {item["id"] for item in payload["checks"]}
-    assert check_ids == {"python", "ffmpeg", "workspace", "hardware"}
+    assert check_ids == {"python", "ffmpeg", "workspace", "hardware", "ai_engine"}
     assert payload["hardware"]["tier_level"] in {0, 1, 2}
     assert payload["hardware"]["tier_id"] in {
         "gpu_none",

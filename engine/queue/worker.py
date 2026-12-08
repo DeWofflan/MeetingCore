@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 from engine.queue.models import Job, JobStatus
 from engine.queue.pipeline import (
     AudioPipeline,
     CancellationToken,
     PipelineCancelledError,
-    StubAudioPipeline,
 )
 from engine.queue.store import JobStore
+
+
+def _default_pipeline(workspace_dir: Path | None = None) -> AudioPipeline:
+    from engine.audio.pipeline_local import SequentialLocalAudioPipeline  # noqa: PLC0415
+
+    return SequentialLocalAudioPipeline(workspace_dir=workspace_dir)
 
 
 class JobWorker:
@@ -22,9 +28,10 @@ class JobWorker:
         store: JobStore,
         pipeline: AudioPipeline | None = None,
         poll_interval_sec: float = 0.5,
+        workspace_dir: Path | None = None,
     ) -> None:
         self.store = store
-        self.pipeline = pipeline or StubAudioPipeline()
+        self.pipeline = pipeline or _default_pipeline(workspace_dir=workspace_dir)
         self.poll_interval_sec = max(0.05, poll_interval_sec)
 
         self._stop_event = threading.Event()

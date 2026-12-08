@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import RecordQueueTab from "./components/RecordQueueTab";
+import VoiceprintsTab from "./components/VoiceprintsTab";
 import type { CheckStatus, PreflightReport } from "./types";
 
 const DEFAULT_ENGINE_URL = "http://127.0.0.1:8765";
 
-type ActiveTab = "preflight" | "record-queue";
+type ActiveTab = "preflight" | "record-queue" | "voiceprints";
 
 function statusLabel(status: CheckStatus): string {
   switch (status) {
@@ -88,11 +89,13 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <div>
-          <p className="eyebrow">MEETINGCORE · FAZ 1A</p>
+          <p className="eyebrow">MEETINGCORE · FAZ 1B</p>
           <h1>
             {activeTab === "preflight"
               ? "Preflight Self-Check & Sistem Durumu"
-              : "Kayıt & İş Kuyruğu"}
+              : activeTab === "voiceprints"
+                ? "Ses Profilleri (Voiceprints)"
+                : "Kayıt & İş Kuyruğu"}
           </h1>
         </div>
         <div className="topbar-actions">
@@ -122,6 +125,13 @@ export default function App() {
         </button>
         <button
           type="button"
+          className={`tab-btn ${activeTab === "voiceprints" ? "tab-btn-active" : ""}`}
+          onClick={() => setActiveTab("voiceprints")}
+        >
+          Ses Profilleri (Voiceprints)
+        </button>
+        <button
+          type="button"
           className={`tab-btn ${activeTab === "preflight" ? "tab-btn-active" : ""}`}
           onClick={() => setActiveTab("preflight")}
         >
@@ -137,6 +147,8 @@ export default function App() {
 
       {activeTab === "record-queue" ? (
         <RecordQueueTab engineUrl={engineUrl} connected={connected} />
+      ) : activeTab === "voiceprints" ? (
+        <VoiceprintsTab engineUrl={engineUrl} connected={connected} />
       ) : (
         <>
           {!report && !errorMessage && (

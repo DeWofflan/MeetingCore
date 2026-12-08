@@ -29,9 +29,9 @@ Her faz, kendi doğrulama testi başarıyla geçmeden bir sonraki faza geçilmey
 - [x] Çift kanallı canlı ses kaydı (Oda Mikrofonu + WASAPI Loopback) ve veri kaybına dayanıklı parçalı (*chunked*) disk kaydı.
 - [x] Harici ses dosyası (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`) yükleme ve kuyruğa ekleme ucu.
 - [x] SQLite kalıcı iş kuyruğu (`RECORDING` -> `PAUSED` -> `QUEUED` -> `PROCESSING_AUDIO` -> `READY_FOR_AGENT` -> `ANALYZING` -> `STAGING_READY` / `CANCELLED`) ve güvenli durdurma mekanizması.
-- [ ] Ekip üyesi ses profili kaydetme (*Voiceprint Enrollment*).
-- [ ] Ardışık yüklemeli ses işleme hattı: `Silero VAD` (CPU) -> `WhisperX / faster-whisper` (GPU + bellek temizliği) -> `ECAPA-TDNN` konuşmacı eşleştirme (GPU + bellek temizliği).
-- [ ] **Doğrulama Testi:** 2 dakikalık örnek bir Türkçe konuşma kaydının 4 GB VRAM sınırını aşmadan işlenip en az iki konuşmacıyı doğru isimle etiketleyen `transcript.json` üretmesi; işlem ortasında "Durdur" komutunun alt süreci temiz kapatıp ham ses dosyasını koruması.
+- [x] Ekip üyesi ses profili kaydetme (*Voiceprint Enrollment*).
+- [x] Ardışık yüklemeli ses işleme hattı: `Silero VAD` (CPU) -> `WhisperX / faster-whisper` (GPU + bellek temizliği) -> `ECAPA-TDNN` konuşmacı eşleştirme (GPU + bellek temizliği).
+- [x] **Doğrulama Testi:** 2 dakikalık örnek bir Türkçe konuşma kaydının 4 GB VRAM sınırını aşmadan işlenip en az iki konuşmacıyı doğru isimle etiketleyen `transcript.json` üretmesi; işlem ortasında "Durdur" komutunun alt süreci temiz kapatıp ham ses dosyasını koruması.
 
 ---
 

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
+
+from engine.audio.pipeline_local import TranscriptDocument
 
 from engine.audio.recorder import (
     AudioDevicesResponse,
@@ -51,9 +54,11 @@ def create_jobs_router(
     worker: JobWorker,
     recorder: DualTrackRecorder,
     recordings_root: Path,
+    workspace_dir: Path | None = None,
 ) -> APIRouter:
     """Build the FastAPI router for audio devices, recording, upload, and jobs."""
     router = APIRouter(prefix="/api", tags=["jobs-and-audio"])
+    resolved_workspace = workspace_dir or recordings_root.parent
 
     @router.get("/audio/devices", response_model=AudioDevicesResponse)
     def get_audio_devices() -> AudioDevicesResponse:
@@ -128,6 +133,27 @@ def create_jobs_router(
         if job is None:
             raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
         return job
+
+    @router.get("/jobs/{job_id}/transcript", response_model=TranscriptDocument)
+    def get_job_transcript(job_id: str) -> TranscriptDocument:
+        """Return the generated transcript.json for a processed job."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        transcript_path = resolved_workspace / "jobs" / job_id / "transcript.json"
+        if not transcript_path.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Bu iş için henüz transkript üretilmedi: {job_id}",
+            )
+        try:
+            raw = json.loads(transcript_path.read_text(encoding="utf-8"))
+            return TranscriptDocument.model_validate(raw)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Transkript dosyası okunamadı: {exc}",
+            ) from exc
 
     @router.post("/jobs/{job_id}/enqueue", response_model=Job)
     def enqueue_job(job_id: str) -> Job:

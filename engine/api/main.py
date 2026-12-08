@@ -13,7 +13,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from engine.api.preflight import PreflightChecker, PreflightReport
 from engine.api.routes_jobs import create_jobs_router
+from engine.api.routes_speakers import create_speakers_router
 from engine.audio.recorder import DualTrackRecorder
+from engine.audio.voiceprint import SpeakerProfileStore
 from engine.queue.pipeline import AudioPipeline
 from engine.queue.store import JobStore
 from engine.queue.worker import JobWorker
@@ -42,7 +44,12 @@ def create_app(
     db_path = resolved_workspace / "meetingcore.db"
 
     job_store = JobStore(db_path=db_path)
-    job_worker = JobWorker(store=job_store, pipeline=pipeline)
+    speaker_store = SpeakerProfileStore(voiceprints_dir=resolved_workspace / "voiceprints")
+    job_worker = JobWorker(
+        store=job_store,
+        pipeline=pipeline,
+        workspace_dir=resolved_workspace,
+    )
     recorder = DualTrackRecorder(
         store=job_store,
         worker=job_worker,
@@ -69,6 +76,7 @@ def create_app(
 
     application.state.workspace_dir = resolved_workspace
     application.state.job_store = job_store
+    application.state.speaker_store = speaker_store
     application.state.job_worker = job_worker
     application.state.recorder = recorder
 
@@ -100,6 +108,13 @@ def create_app(
             worker=job_worker,
             recorder=recorder,
             recordings_root=recordings_root,
+            workspace_dir=resolved_workspace,
+        )
+    )
+    application.include_router(
+        create_speakers_router(
+            store=speaker_store,
+            model_cache_dir=resolved_workspace / "models" / "ecapa_tdnn",
         )
     )
 

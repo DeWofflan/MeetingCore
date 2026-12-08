@@ -31,6 +31,11 @@ class CancellationToken:
         """Return True once cancellation has been requested."""
         return self._event.is_set()
 
+    def check(self) -> None:
+        """Raise PipelineCancelledError immediately if cancellation was requested."""
+        if self._event.is_set():
+            raise PipelineCancelledError("Pipeline execution was cancelled.")
+
     def register_subprocess(
         self, proc: subprocess.Popen[bytes] | subprocess.Popen[str]
     ) -> None:
