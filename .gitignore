@@ -1,0 +1,34 @@
+# Local runtime & private project data
+workspace_data/
+protocols/domain-profile.md
+
+# Environment & secrets
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+*.db
+*.sqlite3
+
+# Node & Tauri / Rust
+node_modules/
+dist/
+target/
+
+# Audio recordings & media
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

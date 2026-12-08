@@ -1,0 +1,60 @@
+# MeetingCore — Geliştirme ve Doğrulama Yol Haritası
+
+Her faz, kendi doğrulama testi başarıyla geçmeden bir sonraki faza geçilmeyecek şekilde kademeli olarak yürütülür.
+
+---
+
+## Faz 0 — Depo, İskelet ve Mimari/Protokol Belgeleri
+- [x] Git deposu (`main` dalı) ve modüler klasör iskeletinin oluşturulması.
+- [x] `.gitignore` kurallarının tanımlanması (yerel veri, ses kayıtları, ortam değişkenleri ve özel profillerin korunması).
+- [x] Public dokümantasyon (`README.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`) ve analiz protokollerinin (`protocols/core-protocol.md`, `protocols/domain-profile.example.md`) yazılması.
+- [x] **Doğrulama Testi:** Commit öncesi öz-denetim (*self-audit*) ile gizlilik sınırlarının, `.gitignore` kapsamının ve doküman tutarlılığının doğrulanması.
+
+---
+
+## Faz 0.5 — Geliştirme Ortamı, Tauri/Python Sidecar ve Preflight Dikey Dilimi
+- [ ] Geliştirme ortamı kurulumu ve sürüm doğrulaması:
+  - Python `3.11` veya `3.12`
+  - Node.js LTS
+  - Rust (`rustup`) + Visual Studio C++ Build Tools (Windows)
+  - `FFmpeg` (PATH erişimi)
+  - NVIDIA CUDA / cuDNN (GPU mevcutsa)
+- [ ] Tauri v2 + React/TypeScript masaüstü kabuğunun başlatılması ve Python FastAPI *sidecar* sürecini otomatik açıp temiz biçimde kapatması.
+- [ ] `Preflight Self-Check` ve `HardwareProfiler` modüllerinin temel uçtan uca entegrasyonu.
+- [ ] **Doğrulama Testi:** Tauri penceresi açıldığında Python motoru yanıt verir, `Preflight Self-Check` (Python/FFmpeg/CUDA/VRAM/izinler) ve `HardwareProfiler` profilini (ör. `Seviye 1 — 4 GB VRAM / Ardışık Yükleme`) arayüze basar; pencere kapatıldığında hiçbir yetim Python süreci kalmaz.
+
+---
+
+## Faz 1 — Çift Kanal Ses Kaydı, İş Kuyruğu ve Ardışık Ses Motoru
+- [ ] Çift kanallı canlı ses kaydı (Oda Mikrofonu + WASAPI Loopback) ve veri kaybına dayanıklı parçalı (*chunked*) disk kaydı.
+- [ ] Harici ses dosyası (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`) yükleme ve kuyruğa ekleme ucu.
+- [ ] SQLite kalıcı iş kuyruğu (`RECORDING` -> `PAUSED` -> `QUEUED` -> `PROCESSING_AUDIO` -> `READY_FOR_AGENT` -> `ANALYZING` -> `STAGING_READY` / `CANCELLED`) ve güvenli durdurma mekanizması.
+- [ ] Ekip üyesi ses profili kaydetme (*Voiceprint Enrollment*).
+- [ ] Ardışık yüklemeli ses işleme hattı: `Silero VAD` (CPU) -> `WhisperX / faster-whisper` (GPU + bellek temizliği) -> `ECAPA-TDNN` konuşmacı eşleştirme (GPU + bellek temizliği).
+- [ ] **Doğrulama Testi:** 2 dakikalık örnek bir Türkçe konuşma kaydının 4 GB VRAM sınırını aşmadan işlenip en az iki konuşmacıyı doğru isimle etiketleyen `transcript.json` üretmesi; işlem ortasında "Durdur" komutunun alt süreci temiz kapatıp ham ses dosyasını koruması.
+
+---
+
+## Faz 2 — Hexagonal Adaptörler, MCP Sunucusu, BYOK Runner ve Verifier Testi
+- [ ] Soyut `SourceAdapter` ve `SinkAdapter` sözleşmelerinin tanımlanması.
+- [ ] İlk adaptör uygulaması: 3 bölgeli yerel Obsidian + Git (`Ortak` -> `Ara/Staging` -> `Ana`) bağlantısı.
+- [ ] MCP (Model Context Protocol) sunucu araçları (`list_pending_jobs`, `get_inbox_items`, `get_transcript`, `write_agenda`, `write_staging_report`).
+- [ ] Opsiyonel BYOK API / Yerel LLM analiz çalıştırıcısı (`engine/runners/`).
+- [ ] `protocols/core-protocol.md` uyumlu *Gap Analysis* ve 4 kriterli *Verifier* öz-sorgulama döngüsünün test edilmesi.
+- [ ] **Doğrulama Testi:** Örnek ham not yığınından `agenda.md` ve `agenda.json` üretilmesi; ardından toplantı transkripti ile kıyaslanarak bilerek atlanan 1 maddenin (`SKIPPED`) ve ucu açık bırakılan 1 kararın (`OPEN_ENDED`) `[DD:SS]` kanıtlarıyla yakalanıp yalnızca `_staging/` alanına yazılması, ana bölgeye hiçbir yazma yapılmaması.
+
+---
+
+## Faz 3 — Masaüstü Kontrol Paneli ve Yerel Ağ (LAN) Mobil PWA Kumanda
+- [ ] Masaüstü kayıt, kuyruk, ses profili ve *Preflight* durumu yönetim ekranları.
+- [ ] Yerel ağda çalışan `/remote` mobil PWA kumanda arayüzü (WebSocket gerçek zamanlı senkronizasyon).
+- [ ] Toplantı sırasında gündem maddelerine dokunarak canlı zaman damgası (*Chapter Marker*) ekleme ve `markers.json` üretimi.
+- [ ] **Doğrulama Testi:** Aynı yerel ağdaki (Wi-Fi) mobil cihazdan PC'deki kaydı başlatıp duraklatmak, canlı gündem maddesine dokunarak `markers.json` içine doğru zaman damgasını kaydetmek.
+
+---
+
+## Faz 4 — Üretim Paketleme, OS Keychain ve Yeni Platform Adaptörleri
+- [ ] Tauri v2 üretim derlemesi ve kurulum paketi oluşturma.
+- [ ] OS Keychain (*Windows Credential Manager / macOS Keychain / Linux Secret Service*) üzerinden şifreli BYOK anahtar yönetimi.
+- [ ] Yeni `SourceAdapter` / `SinkAdapter` eklentileri: Discord, Slack, Notion ve Jira entegrasyonları.
+- [ ] **Doğrulama Testi:** Paketlenmiş uygulamanın temiz ortamda kurulup açılması, anahtarın işletim sistemi kasasında güvenli saklanması ve yeni bir adaptörün çekirdek motor koduna dokunulmadan devreye alınabilmesi.
