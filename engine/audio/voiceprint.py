@@ -20,6 +20,14 @@ DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_MATCH_THRESHOLD = 0.45
 MIN_NEW_CLUSTER_DURATION_SEC = 1.8
 POST_MERGE_CLUSTER_THRESHOLD = 0.55
+ROOM_MIC_CLUSTER_DISTANCE_DEFAULT = 0.52
+ROOM_MIC_CLUSTER_DISTANCE_ACOUSTICS_MODE = 0.60
+ORPHAN_CLUSTER_MAX_DURATION_SEC = 4.5
+ORPHAN_CLUSTER_MAX_SEGMENTS = 2
+ORPHAN_CLUSTER_MERGE_MIN_SIM = 0.32
+ACOUSTIC_BARRIER_MIN_CLEAN_SEC = 15.0
+ACOUSTIC_BARRIER_MIN_CONSISTENCY = 0.55
+ACOUSTIC_BARRIER_CONFLICT_THRESHOLD = 0.65
 MIN_SPEECH_SAMPLES = 4000  # 0.25s at 16kHz
 
 
@@ -692,6 +700,30 @@ def _inherit_nearest_speaker(
     return (best_label or "Konuşmacı 1"), best_cid
 
 
+def _compute_weighted_cluster_centroid(
+    members: list[int],
+    embeddings: list[np.ndarray | None],
+    durations: list[float],
+    energies: list[float] | None = None,
+) -> np.ndarray:
+    """Compute cluster centroid blending all members with top-3 cleanest/highest-energy segments."""
+    valid_members = [m for m in members if embeddings[m] is not None]
+    vecs = [l2_normalize(embeddings[m]) for m in valid_members]  # type: ignore[arg-type]
+    full_centroid = l2_normalize(np.mean(np.vstack(vecs), axis=0))
+    if len(valid_members) <= 3:
+        return full_centroid
+
+    def _cleanliness_score(seg_idx: int) -> float:
+        if energies is not None and seg_idx < len(energies) and energies[seg_idx] > 0.0:
+            return float(energies[seg_idx])
+        return float(durations[seg_idx])
+
+    ranked = sorted(valid_members, key=_cleanliness_score, reverse=True)[:3]
+    top3_vecs = [l2_normalize(embeddings[m]) for m in ranked]  # type: ignore[arg-type]
+    top3_centroid = l2_normalize(np.mean(np.vstack(top3_vecs), axis=0))
+    return l2_normalize(0.55 * full_centroid + 0.45 * top3_centroid)
+
+
 def cluster_and_match_segments(
     *,
     embeddings: list[np.ndarray | None],
@@ -702,15 +734,23 @@ def cluster_and_match_segments(
     match_threshold: float = DEFAULT_MATCH_THRESHOLD,
     cluster_distance_threshold: float | None = None,
     min_cluster_duration_sec: float = MIN_NEW_CLUSTER_DURATION_SEC,
+    room_acoustics_mode: bool = False,
+    energies: list[float] | None = None,
+    orphan_max_duration_sec: float = ORPHAN_CLUSTER_MAX_DURATION_SEC,
+    orphan_merge_min_sim: float = ORPHAN_CLUSTER_MERGE_MIN_SIM,
 ) -> GlobalClusteringResult:
-    """Two-pass global hierarchical clustering (scipy average cosine) + centroid matching.
+    """Two-pass global hierarchical clustering (scipy average cosine) + orphan consolidation.
 
     1. Collects all clean segments with ``duration >= min_cluster_duration_sec`` (1.8s)
        and clusters their L2-normalized embeddings in a single global pass using
        ``scipy.cluster.hierarchy`` (cosine distance, average linkage).
-    2. Computes each cluster's L2-normalized centroid and matches it against enrolled
-       profiles; unknown clusters are numbered chronologically ('Konuşmacı 1', ...).
-    3. Short segments (< 1.8s) NEVER open a new cluster; they match an existing cluster
+    2. Applies adaptive cosine distance thresholding for room microphones
+       (0.52 default for room_mic; 0.60 when ``room_acoustics_mode`` is enabled).
+    3. Consolidates small orphan unknown clusters (< 4.5s total duration or <= 2 segments)
+       into the closest existing cluster/profile when similarity >= 0.32.
+    4. Weights each cluster centroid with its top-3 highest-energy (cleanest) segments
+       for stable enrolled-profile matching.
+    5. Short segments (< 1.8s) NEVER open a new cluster; they match an existing cluster
        or enrolled profile if confident, otherwise inherit the nearest neighbor speaker.
     """
     n_total = len(embeddings)
@@ -724,11 +764,15 @@ def cluster_and_match_segments(
             cluster_first_starts=np.zeros((0,), dtype=np.float32),
         )
 
-    dist_thresh = (
-        float(cluster_distance_threshold)
-        if cluster_distance_threshold is not None
-        else max(0.05, min(0.95, 1.0 - float(match_threshold)))
-    )
+    has_room_mic = any(ch == "room_mic" for ch in channels)
+    if cluster_distance_threshold is not None:
+        dist_thresh = float(cluster_distance_threshold)
+    elif room_acoustics_mode:
+        dist_thresh = ROOM_MIC_CLUSTER_DISTANCE_ACOUSTICS_MODE
+    elif has_room_mic:
+        dist_thresh = ROOM_MIC_CLUSTER_DISTANCE_DEFAULT
+    else:
+        dist_thresh = max(0.05, min(0.95, 1.0 - float(match_threshold)))
 
     durations = [max(0.0, float(e) - float(s)) for s, e in zip(starts, ends)]
     eligible_indices = [
@@ -773,8 +817,64 @@ def cluster_and_match_segments(
         raw_cid = int(raw_assignments[pos])
         raw_groups.setdefault(raw_cid, []).append(seg_idx)
 
-    sorted_groups = sorted(
+    groups: list[list[int]] = sorted(
         raw_groups.values(),
+        key=lambda members: min(starts[m] for m in members),
+    )
+
+    # Orphan cluster consolidation: absorb small unknown clusters (<4.5s or <=2 segments)
+    # into the closest existing cluster/profile when cosine similarity >= orphan_merge_min_sim (0.32)
+    def _best_enrolled_score(centroid: np.ndarray) -> tuple[str | None, float]:
+        best_name: str | None = None
+        best_sim = -1.0
+        for prof, ref_vec in enrolled_cache:
+            sim = cosine_similarity(centroid, ref_vec)
+            if sim > best_sim:
+                best_sim = sim
+                best_name = prof.name
+        return best_name, best_sim
+
+    consolidated = True
+    while consolidated and len(groups) > 1:
+        consolidated = False
+        centroids = [
+            _compute_weighted_cluster_centroid(m, embeddings, durations, energies)
+            for m in groups
+        ]
+        group_durs = [sum(durations[idx] for idx in m) for m in groups]
+        group_enrolled = [_best_enrolled_score(c) for c in centroids]
+
+        # Try merging the smallest orphan unknown cluster first
+        orphan_candidates = [
+            i
+            for i in range(len(groups))
+            if group_enrolled[i][1] < match_threshold
+            and (
+                group_durs[i] < orphan_max_duration_sec
+                or len(groups[i]) <= ORPHAN_CLUSTER_MAX_SEGMENTS
+            )
+        ]
+        orphan_candidates.sort(key=lambda idx: (group_durs[idx], len(groups[idx])))
+
+        for orphan_idx in orphan_candidates:
+            best_target = -1
+            best_sim = -1.0
+            for target_idx in range(len(groups)):
+                if target_idx == orphan_idx:
+                    continue
+                sim = cosine_similarity(centroids[orphan_idx], centroids[target_idx])
+                if sim >= orphan_merge_min_sim and sim > best_sim:
+                    best_sim = sim
+                    best_target = target_idx
+
+            if best_target >= 0:
+                groups[best_target] = sorted(groups[best_target] + groups[orphan_idx])
+                groups.pop(orphan_idx)
+                consolidated = True
+                break
+
+    sorted_groups = sorted(
+        groups,
         key=lambda members: min(starts[m] for m in members),
     )
 
@@ -785,8 +885,7 @@ def cluster_and_match_segments(
 
     seg_cluster_ids = [-1] * n_total
     for cid, members in enumerate(sorted_groups):
-        vecs = [l2_normalize(embeddings[m]) for m in members if embeddings[m] is not None]  # type: ignore[arg-type]
-        centroid = l2_normalize(np.mean(np.vstack(vecs), axis=0))
+        centroid = _compute_weighted_cluster_centroid(members, embeddings, durations, energies)
         cluster_centroids[cid] = centroid
         cluster_first_starts[cid] = float(min(starts[m] for m in members))
         for m in members:
@@ -861,4 +960,116 @@ def cluster_and_match_segments(
         cluster_ids=cluster_ids_arr,
         cluster_centroids=cluster_centroids,
         cluster_first_starts=cluster_first_starts,
+    )
+
+
+@dataclass
+class AcousticBarrierResult:
+    """Three-criterion acoustic verification for a candidate speaker profile."""
+
+    acoustic_clean_seconds: float
+    acoustic_consistency: float
+    conflict_with_profile: str | None
+    acoustic_ready: bool
+
+
+def evaluate_candidate_acoustics(
+    *,
+    job_dir: Path,
+    segments: list[Any],
+    source_speaker: str,
+    suggested_name: str,
+    speaker_store: SpeakerProfileStore,
+    min_clean_sec: float = ACOUSTIC_BARRIER_MIN_CLEAN_SEC,
+    min_consistency: float = ACOUSTIC_BARRIER_MIN_CONSISTENCY,
+    conflict_threshold: float = ACOUSTIC_BARRIER_CONFLICT_THRESHOLD,
+) -> AcousticBarrierResult:
+    """Audit a candidate speaker's voice data in embeddings.npz against the 3-criterion barrier.
+
+    1. ``acoustic_clean_seconds``: total non-overlapping clean speaking duration (>= 15.0s).
+    2. ``acoustic_consistency``: mean cosine similarity of speaker's segment embeddings
+       against their centroid (>= 0.55 prevents two speakers merged into one cluster).
+    3. ``conflict_with_profile``: warns if centroid matches an existing enrolled profile
+       at >= 0.65 cosine similarity (excluding exact match with ``suggested_name``).
+    """
+    target_cf = source_speaker.strip().casefold()
+    suggested_cf = suggested_name.strip().casefold()
+
+    own_indices: list[int] = []
+    other_spans: list[tuple[float, float]] = []
+    for idx, seg in enumerate(segments):
+        s_start = float(getattr(seg, "start", 0.0) if not isinstance(seg, dict) else seg.get("start", 0.0))
+        s_end = float(getattr(seg, "end", 0.0) if not isinstance(seg, dict) else seg.get("end", 0.0))
+        s_spk = str(getattr(seg, "speaker", "") if not isinstance(seg, dict) else seg.get("speaker", "")).strip()
+        if s_end <= s_start:
+            continue
+        if s_spk.casefold() == target_cf:
+            own_indices.append(idx)
+        else:
+            other_spans.append((s_start, s_end))
+
+    clean_indices: list[int] = []
+    clean_seconds = 0.0
+    for idx in own_indices:
+        seg = segments[idx]
+        s_start = float(getattr(seg, "start", 0.0) if not isinstance(seg, dict) else seg.get("start", 0.0))
+        s_end = float(getattr(seg, "end", 0.0) if not isinstance(seg, dict) else seg.get("end", 0.0))
+        overlaps = any(
+            not (s_end <= o_start + 0.05 or s_start >= o_end - 0.05)
+            for o_start, o_end in other_spans
+        )
+        if not overlaps:
+            clean_indices.append(idx)
+            clean_seconds += max(0.0, s_end - s_start)
+
+    clean_seconds = round(clean_seconds, 2)
+    consistency = 0.0
+    conflict_profile: str | None = None
+
+    npz_path = job_dir / "embeddings.npz"
+    if npz_path.is_file():
+        try:
+            with np.load(npz_path) as data:
+                emb_mat = np.asarray(data["segment_embeddings"], dtype=np.float32)
+                has_emb = np.asarray(data["segment_has_embedding"], dtype=bool)
+
+            vecs: list[np.ndarray] = []
+            check_indices = clean_indices if clean_indices else own_indices
+            for idx in check_indices:
+                if idx < emb_mat.shape[0] and bool(has_emb[idx]):
+                    v = l2_normalize(emb_mat[idx])
+                    if float(np.linalg.norm(v)) > 1e-6:
+                        vecs.append(v)
+
+            if vecs:
+                centroid = l2_normalize(np.mean(np.vstack(vecs), axis=0))
+                if len(vecs) >= 2:
+                    sims = [cosine_similarity(v, centroid) for v in vecs]
+                    consistency = round(float(np.mean(sims)), 4)
+                else:
+                    consistency = 1.0 if clean_seconds >= min_clean_sec else 0.75
+
+                best_conflict_name: str | None = None
+                best_conflict_sim = -1.0
+                for prof, ref_vec in speaker_store.load_embeddings():
+                    if prof.name.strip().casefold() == suggested_cf:
+                        continue
+                    sim = cosine_similarity(centroid, ref_vec)
+                    if sim >= conflict_threshold and sim > best_conflict_sim:
+                        best_conflict_sim = sim
+                        best_conflict_name = prof.name
+                conflict_profile = best_conflict_name
+        except Exception:  # noqa: BLE001
+            consistency = 0.0
+
+    acoustic_ready = (
+        clean_seconds >= min_clean_sec
+        and consistency >= min_consistency
+        and conflict_profile is None
+    )
+    return AcousticBarrierResult(
+        acoustic_clean_seconds=clean_seconds,
+        acoustic_consistency=consistency,
+        conflict_with_profile=conflict_profile,
+        acoustic_ready=acoustic_ready,
     )

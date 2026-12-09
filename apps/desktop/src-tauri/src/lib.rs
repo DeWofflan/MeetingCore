@@ -1,3 +1,4 @@
+use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -116,6 +117,7 @@ const DEFAULT_PORT: u16 = 8765;
 const KEYCHAIN_SERVICE: &str = "org.meetingcore.desktop";
 
 struct ManagedEngine {
+    port: u16,
     url: String,
     child: Option<Child>,
     #[cfg(target_os = "windows")]
@@ -123,6 +125,50 @@ struct ManagedEngine {
 }
 
 impl ManagedEngine {
+    fn is_child_alive(&mut self) -> bool {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return true,
+                Ok(Some(_)) | Err(_) => {
+                    self.child = None;
+                    #[cfg(target_os = "windows")]
+                    {
+                        self.job.take();
+                    }
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    fn respawn(&mut self) -> String {
+        self.shutdown();
+        let port = select_available_port();
+        let url = format!("http://127.0.0.1:{port}");
+        let child = spawn_python_engine(port);
+        #[cfg(target_os = "windows")]
+        let job = child
+            .as_ref()
+            .and_then(|c| win_job::KillOnCloseJob::attach(c.as_raw_handle()));
+
+        self.port = port;
+        self.url = url.clone();
+        self.child = child;
+        #[cfg(target_os = "windows")]
+        {
+            self.job = job;
+        }
+        url
+    }
+
+    fn ensure_running(&mut self) -> String {
+        if self.is_child_alive() {
+            return self.url.clone();
+        }
+        self.respawn()
+    }
+
     fn shutdown(&mut self) {
         if let Some(mut child) = self.child.take() {
             let pid = child.id();
@@ -174,6 +220,24 @@ fn get_engine_url(state: State<'_, EngineState>) -> String {
         .inner
         .lock()
         .map(|guard| guard.url.clone())
+        .unwrap_or_else(|_| format!("http://127.0.0.1:{DEFAULT_PORT}"))
+}
+
+#[tauri::command]
+fn ensure_engine_running(state: State<'_, EngineState>) -> String {
+    state
+        .inner
+        .lock()
+        .map(|mut guard| guard.ensure_running())
+        .unwrap_or_else(|_| format!("http://127.0.0.1:{DEFAULT_PORT}"))
+}
+
+#[tauri::command]
+fn restart_engine(state: State<'_, EngineState>) -> String {
+    state
+        .inner
+        .lock()
+        .map(|mut guard| guard.respawn())
         .unwrap_or_else(|_| format!("http://127.0.0.1:{DEFAULT_PORT}"))
 }
 
@@ -232,13 +296,24 @@ fn toggle_main_window(app: &tauri::AppHandle) {
     }
 }
 
+fn is_port_truly_free(port: u16) -> bool {
+    let any_ok = TcpListener::bind(("0.0.0.0", port)).ok();
+    if any_ok.is_none() {
+        return false;
+    }
+    drop(any_ok);
+    let local_ok = TcpListener::bind(("127.0.0.1", port)).ok();
+    local_ok.is_some()
+}
+
 fn select_available_port() -> u16 {
-    if let Ok(listener) = TcpListener::bind(("0.0.0.0", DEFAULT_PORT)) {
-        drop(listener);
-        return DEFAULT_PORT;
+    for port in DEFAULT_PORT..(DEFAULT_PORT + 35) {
+        if is_port_truly_free(port) {
+            return port;
+        }
     }
 
-    TcpListener::bind(("0.0.0.0", 0))
+    TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
         .map(|addr| addr.port())
         .unwrap_or(DEFAULT_PORT)
@@ -279,24 +354,57 @@ fn resolve_project_root() -> PathBuf {
 
 fn resolve_python_executable(project_root: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
-    let venv_python = project_root.join(".venv").join("Scripts").join("python.exe");
-
-    #[cfg(not(target_os = "windows"))]
-    let venv_python = project_root.join(".venv").join("bin").join("python");
-
-    if venv_python.is_file() {
-        venv_python
-    } else {
+    {
+        for rel in [
+            [".venv", "Scripts", "python.exe"],
+            ["venv", "Scripts", "python.exe"],
+        ] {
+            let candidate = project_root.join(rel[0]).join(rel[1]).join(rel[2]);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
         PathBuf::from("python")
     }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for rel in [[".venv", "bin", "python"], ["venv", "bin", "python"]] {
+            let candidate = project_root.join(rel[0]).join(rel[1]).join(rel[2]);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from("python3")
+    }
+}
+
+fn open_sidecar_log(project_root: &Path) -> Option<fs::File> {
+    let logs_dir = project_root.join("workspace_data").join("logs");
+    fs::create_dir_all(&logs_dir).ok()?;
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(logs_dir.join("engine_sidecar.log"))
+        .ok()
 }
 
 fn spawn_python_engine(port: u16) -> Option<Child> {
     let project_root = resolve_project_root();
     let python_bin = resolve_python_executable(&project_root);
 
+    let (stdout_cfg, stderr_cfg) = match open_sidecar_log(&project_root) {
+        Some(log_file) => match log_file.try_clone() {
+            Ok(err_file) => (Stdio::from(log_file), Stdio::from(err_file)),
+            Err(_) => (Stdio::from(log_file), Stdio::null()),
+        },
+        None => (Stdio::null(), Stdio::null()),
+    };
+
     let mut cmd = Command::new(python_bin);
     cmd.current_dir(&project_root)
+        .env("PYTHONPATH", &project_root)
         .env("MEETINGCORE_PORT", port.to_string())
         .env("PYTHONUTF8", "1")
         .env("PYTHONUNBUFFERED", "1")
@@ -309,8 +417,8 @@ fn spawn_python_engine(port: u16) -> Option<Child> {
             "--port",
             &port.to_string(),
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -330,6 +438,7 @@ pub fn run() {
 
     let engine_state = EngineState {
         inner: Arc::new(Mutex::new(ManagedEngine {
+            port,
             url: engine_url,
             child,
             #[cfg(target_os = "windows")]
@@ -380,6 +489,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_engine_url,
+            ensure_engine_running,
+            restart_engine,
             save_secret,
             get_secret,
             delete_secret

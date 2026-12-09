@@ -13,6 +13,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from engine.audio.process_loopback import (
+    ProcessLoopbackCapture,
+    is_process_loopback_supported,
+)
 from engine.queue.models import Job, JobStatus
 from engine.queue.store import JobStore
 from engine.queue.worker import JobWorker
@@ -52,6 +56,9 @@ class RecorderStatus(BaseModel):
     title: str | None = None
     mic_device_index: int | None = None
     loopback_device_index: int | None = None
+    capture_mode: Literal["process_loopback", "device_loopback", "mic_only", "idle"] = "idle"
+    target_process_id: int | None = None
+    target_process_name: str | None = None
     elapsed_sec: float = 0.0
     mic_chunks: int = 0
     loopback_chunks: int = 0
@@ -390,6 +397,7 @@ class _TrackCapture:
         chunks_dir: Path,
         chunk_duration_sec: float,
         pause_event: threading.Event,
+        on_pcm_chunk: Any = None,
     ) -> None:
         self.pa = pa
         self.device_index = device_index
@@ -397,6 +405,7 @@ class _TrackCapture:
         self.chunks_dir = chunks_dir
         self.chunk_duration_sec = max(1.0, chunk_duration_sec)
         self.pause_event = pause_event
+        self.on_pcm_chunk = on_pcm_chunk
 
         dev_info = pa.get_device_info_by_index(device_index)
         max_channels = int(dev_info.get("maxInputChannels", 1))
@@ -501,6 +510,11 @@ class _TrackCapture:
                     chunk_index += 1
                     bytes_in_chunk = 0
                 current_wf.writeframes(item)
+                if self.on_pcm_chunk is not None:
+                    try:
+                        self.on_pcm_chunk(item, self.sample_rate, self.channels)
+                    except Exception:  # noqa: BLE001
+                        pass
                 bytes_in_chunk += len(item)
                 if bytes_in_chunk >= self.bytes_per_chunk:
                     current_wf.close()
@@ -538,14 +552,42 @@ class DualTrackRecorder:
         self._pause_event = threading.Event()
         self._pa: Any = None
         self._mic_capture: _TrackCapture | None = None
-        self._loopback_capture: _TrackCapture | None = None
+        self._loopback_capture: Any = None
         self._active_job_id: str | None = None
         self._active_title: str | None = None
         self._mic_device_index: int | None = None
         self._loopback_device_index: int | None = None
+        self._capture_mode: Literal["process_loopback", "device_loopback", "mic_only", "idle"] = "idle"
+        self._target_process_id: int | None = None
+        self._target_process_name: str | None = None
         self._accumulated_sec: float = 0.0
         self._segment_started_at: float | None = None
         self._last_error: str | None = None
+        self._live_tap: Any = None
+        self._session_hooks: list[Any] = []
+
+    def attach_live_tap(self, live_tap: Any) -> None:
+        """Attach a non-blocking LiveAudioTap to receive copies of live PCM buffers."""
+        with self._lock:
+            self._live_tap = live_tap
+
+    def register_session_hook(self, hook: Any) -> None:
+        """Register a callback object with on_session_start(job_id) / on_session_stop(job_id)."""
+        with self._lock:
+            self._session_hooks.append(hook)
+
+    def _make_pcm_tap_callback(self, channel_label: Literal["Sen", "Karşı Taraf"]) -> Any:
+        def _tap(pcm_bytes: bytes, sample_rate: int, channels: int) -> None:
+            tap = self._live_tap
+            if tap is not None and tap.enabled:
+                tap.push_pcm(
+                    channel_label=channel_label,
+                    pcm_bytes=pcm_bytes,
+                    sample_rate=sample_rate,
+                    channels=channels,
+                    timestamp_sec=self._current_elapsed_sec(),
+                )
+        return _tap
 
     def _current_elapsed_sec(self) -> float:
         elapsed = self._accumulated_sec
@@ -562,6 +604,9 @@ class DualTrackRecorder:
                 title=self._active_title,
                 mic_device_index=self._mic_device_index,
                 loopback_device_index=self._loopback_device_index,
+                capture_mode=self._capture_mode,
+                target_process_id=self._target_process_id,
+                target_process_name=self._target_process_name,
                 elapsed_sec=self._current_elapsed_sec(),
                 mic_chunks=len(self._mic_capture.chunk_paths) if self._mic_capture else 0,
                 loopback_chunks=(
@@ -578,14 +623,20 @@ class DualTrackRecorder:
         title: str | None = None,
         mic_device_index: int | None = None,
         loopback_device_index: int | None = None,
+        target_process_id: int | None = None,
+        target_process_name: str | None = None,
     ) -> tuple[Job, RecorderStatus]:
-        """Start a new dual-track chunked recording session."""
+        """Start a new dual-track chunked recording session (with optional Process Loopback)."""
         with self._lock:
             if self._state != "idle":
                 raise RuntimeError("Aktif bir kayıt oturumu zaten devam ediyor.")
-            if pyaudio is None:
+            if pyaudio is None and target_process_id is None:
                 raise RuntimeError("PyAudioWPatch yüklü değil; canlı kayıt başlatılamaz.")
-            if mic_device_index is None and loopback_device_index is None:
+            if (
+                mic_device_index is None
+                and loopback_device_index is None
+                and target_process_id is None
+            ):
                 devices = list_audio_devices()
                 default_mic = next((d for d in devices.microphones if d.is_default), None)
                 default_loop = next((d for d in devices.loopbacks if d.is_default), None)
@@ -599,7 +650,11 @@ class DualTrackRecorder:
                     if default_loop
                     else (devices.loopbacks[0].index if devices.loopbacks else None)
                 )
-            if mic_device_index is None and loopback_device_index is None:
+            if (
+                mic_device_index is None
+                and loopback_device_index is None
+                and target_process_id is None
+            ):
                 raise RuntimeError("Kayıt için kullanılabilir ses cihazı bulunamadı.")
 
             session_title = (title or "").strip() or time.strftime(
@@ -617,12 +672,19 @@ class DualTrackRecorder:
 
             self._pause_event.clear()
             self._last_error = None
-            pa = pyaudio.PyAudio()
+            pa = pyaudio.PyAudio() if pyaudio is not None else None
             mic_cap: _TrackCapture | None = None
-            loop_cap: _TrackCapture | None = None
+            loop_cap: Any = None
+            active_capture_mode: Literal[
+                "process_loopback", "device_loopback", "mic_only", "idle"
+            ] = "mic_only"
+            effective_target_pid: int | None = None
+            effective_target_name: str | None = None
 
             try:
                 if mic_device_index is not None:
+                    if pa is None:
+                        raise RuntimeError("Mikrofon kaydı için PyAudioWPatch gereklidir.")
                     mic_cap = _TrackCapture(
                         pa=pa,
                         device_index=mic_device_index,
@@ -630,27 +692,64 @@ class DualTrackRecorder:
                         chunks_dir=chunks_dir,
                         chunk_duration_sec=self.chunk_duration_sec,
                         pause_event=self._pause_event,
+                        on_pcm_chunk=self._make_pcm_tap_callback("Sen"),
                     )
                     mic_cap.start()
-                if loopback_device_index is not None:
-                    loop_cap = _TrackCapture(
-                        pa=pa,
-                        device_index=loopback_device_index,
-                        track_name="loopback",
-                        chunks_dir=chunks_dir,
-                        chunk_duration_sec=self.chunk_duration_sec,
-                        pause_event=self._pause_event,
-                    )
-                    loop_cap.start()
+
+                # Channel 2: Try isolated Process Loopback first if target_process_id is specified;
+                # cleanly fall back to device-level WASAPI loopback if unsupported or activation fails.
+                process_loopback_ok = False
+                if target_process_id is not None and is_process_loopback_supported():
+                    try:
+                        proc_cap = ProcessLoopbackCapture(
+                            target_pid=target_process_id,
+                            chunks_dir=chunks_dir,
+                            chunk_duration_sec=self.chunk_duration_sec,
+                            pause_event=self._pause_event,
+                            on_pcm_chunk=self._make_pcm_tap_callback("Karşı Taraf"),
+                        )
+                        proc_cap.start()
+                        loop_cap = proc_cap
+                        process_loopback_ok = True
+                        active_capture_mode = "process_loopback"
+                        effective_target_pid = target_process_id
+                        effective_target_name = (target_process_name or "").strip() or None
+                    except Exception:  # noqa: BLE001
+                        process_loopback_ok = False
+
+                if not process_loopback_ok:
+                    fallback_loop_idx = loopback_device_index
+                    if fallback_loop_idx is None and target_process_id is not None and pa is not None:
+                        devices = list_audio_devices()
+                        def_loop = next((d for d in devices.loopbacks if d.is_default), None)
+                        fallback_loop_idx = (
+                            def_loop.index
+                            if def_loop
+                            else (devices.loopbacks[0].index if devices.loopbacks else None)
+                        )
+                    if fallback_loop_idx is not None and pa is not None:
+                        loop_cap = _TrackCapture(
+                            pa=pa,
+                            device_index=fallback_loop_idx,
+                            track_name="loopback",
+                            chunks_dir=chunks_dir,
+                            chunk_duration_sec=self.chunk_duration_sec,
+                            pause_event=self._pause_event,
+                            on_pcm_chunk=self._make_pcm_tap_callback("Karşı Taraf"),
+                        )
+                        loop_cap.start()
+                        loopback_device_index = fallback_loop_idx
+                        active_capture_mode = "device_loopback"
             except Exception as exc:
                 if mic_cap is not None:
                     mic_cap.stop()
                 if loop_cap is not None:
                     loop_cap.stop()
-                try:
-                    pa.terminate()
-                except Exception:  # noqa: BLE001
-                    pass
+                if pa is not None:
+                    try:
+                        pa.terminate()
+                    except Exception:  # noqa: BLE001
+                        pass
                 self.store.update_job(
                     job.id,
                     status=JobStatus.FAILED,
@@ -665,9 +764,18 @@ class DualTrackRecorder:
             self._active_title = job.title
             self._mic_device_index = mic_device_index
             self._loopback_device_index = loopback_device_index
+            self._capture_mode = active_capture_mode
+            self._target_process_id = effective_target_pid
+            self._target_process_name = effective_target_name
             self._accumulated_sec = 0.0
             self._segment_started_at = time.monotonic()
             self._state = "recording"
+
+            for hook in list(self._session_hooks):
+                try:
+                    hook.on_session_start(job.id)
+                except Exception:  # noqa: BLE001
+                    pass
 
             return job, self.status()
 
@@ -722,6 +830,9 @@ class DualTrackRecorder:
             self._active_title = None
             self._mic_device_index = None
             self._loopback_device_index = None
+            self._capture_mode = "idle"
+            self._target_process_id = None
+            self._target_process_name = None
             self._accumulated_sec = 0.0
             self._segment_started_at = None
             self._pause_event.clear()
@@ -779,6 +890,11 @@ class DualTrackRecorder:
         )
         if auto_enqueue:
             self.worker.notify()
+        for hook in list(self._session_hooks):
+            try:
+                hook.on_session_stop(job_id)
+            except Exception:  # noqa: BLE001
+                pass
         assert updated is not None
         return updated
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from typing import Any
+
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
@@ -14,8 +16,18 @@ from engine.adapters.protocol_loader import ProtocolLoader
 from engine.analysis.byok_runner import (
     ByokConfig,
     ByokConfigurationError,
+    ByokExecutionError,
     ByokProvider,
     ByokRunner,
+)
+from engine.analysis.identity_extractor import (
+    SpeakerCandidate,
+    enrich_candidates_with_acoustics,
+    extract_deterministic_candidates,
+    extract_llm_candidates,
+    load_candidates,
+    merge_candidates,
+    save_candidates_atomic,
 )
 from engine.analysis.schemas import StagingAnalysisPayload
 from engine.analysis.staging_writer import StagingWriter
@@ -24,7 +36,12 @@ from engine.audio.pipeline_local import (
     TranscriptDocument,
     apply_repaired_turns,
     ensure_transcript_turns,
+    rename_speaker_in_transcript,
     save_transcript_atomic,
+)
+from engine.audio.speaker_clips import (
+    enroll_speaker_from_job,
+    rematch_speaker_across_jobs,
 )
 from engine.audio.stt_remote import RuntimeSecretsStore, SttConfigStore
 from engine.audio.voiceprint import SpeakerProfileStore
@@ -65,6 +82,23 @@ class RepairTranscriptRequest(BaseModel):
     base_url: str | None = None
     api_key: str | None = Field(default=None, repr=False)
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+
+
+class DetectIdentitiesRequest(BaseModel):
+    """Optional BYOK settings for Layer 2 contextual speaker identity detection."""
+
+    use_llm: bool = False
+    provider: ByokProvider = "groq"
+    model: str = "llama-3.3-70b-versatile"
+    base_url: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
+
+
+class ApproveCandidateRequest(BaseModel):
+    """Human approval options for a detected speaker identity candidate."""
+
+    rename_only: bool = False
+    override_name: str | None = None
 
 
 def create_analysis_router(
@@ -255,6 +289,7 @@ def create_analysis_router(
             base_url=payload.base_url,
             api_key=resolved_api_key,
             temperature=payload.temperature,
+            timeout_sec=180.0,
         )
         runner = ByokRunner(config=byok_cfg)
         try:
@@ -262,8 +297,15 @@ def create_analysis_router(
         except ByokConfigurationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        raw = json.loads(transcript_path.read_text(encoding="utf-8"))
-        doc = ensure_transcript_turns(TranscriptDocument.model_validate(raw))
+        try:
+            raw = json.loads(transcript_path.read_text(encoding="utf-8"))
+            doc = ensure_transcript_turns(TranscriptDocument.model_validate(raw))
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Transkript dosyası okunamadı: {exc}",
+            ) from exc
+
         stt_cfg = stt_config_store.load()
         speaker_names = [p.name for p in resolved_speakers.list_profiles()]
         for t in doc.turns:
@@ -287,15 +329,197 @@ def create_analysis_router(
                 speakers=speaker_names,
                 approved_context=approved_context,
             )
+        except ByokConfigurationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ByokExecutionError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(
                 status_code=502,
-                detail=f"Bağlamsal onarım başarısız oldu: {exc}",
+                detail=f"Bağlamsal onarım sırasında beklenmeyen hata oluştu: {exc}",
             ) from exc
 
         updated = apply_repaired_turns(doc, repaired_turns)
         save_transcript_atomic(transcript_path, updated)
         return updated
+
+    @router.get("/jobs/{job_id}/candidates", response_model=list[SpeakerCandidate])
+    def get_job_candidates(job_id: str) -> list[SpeakerCandidate]:
+        """Return persisted speaker identity candidates for a job."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        return load_candidates(workspace_dir / "jobs" / job_id)
+
+    @router.post("/jobs/{job_id}/detect-identities", response_model=list[SpeakerCandidate])
+    def detect_job_identities(
+        job_id: str,
+        payload: DetectIdentitiesRequest | None = None,
+    ) -> list[SpeakerCandidate]:
+        """Run Layer 1 deterministic rules (+ optional Layer 2 BYOK LLM) and acoustic barrier."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+
+        job_dir = workspace_dir / "jobs" / job_id
+        transcript_path = job_dir / "transcript.json"
+        if not transcript_path.is_file():
+            raise HTTPException(
+                status_code=409,
+                detail=f"Kimlik tespiti için önce transkript üretilmelidir: {job_id}",
+            )
+
+        raw = json.loads(transcript_path.read_text(encoding="utf-8"))
+        doc = ensure_transcript_turns(TranscriptDocument.model_validate(raw))
+
+        detected = extract_deterministic_candidates(doc)
+
+        req = payload or DetectIdentitiesRequest()
+        if req.use_llm:
+            resolved_api_key = (
+                req.api_key.strip()
+                if req.api_key and req.api_key.strip()
+                else resolved_secrets.get_llm_key(req.provider)
+            )
+            byok_cfg = ByokConfig(
+                provider=req.provider,
+                model=req.model,
+                base_url=req.base_url,
+                api_key=resolved_api_key,
+                temperature=0.1,
+                timeout_sec=120.0,
+            )
+            runner = ByokRunner(config=byok_cfg)
+            try:
+                runner._validate_config()
+                llm_cands = extract_llm_candidates(doc, runner)
+                existing_speakers = {c.source_speaker for c in detected}
+                for cand in llm_cands:
+                    if cand.source_speaker not in existing_speakers:
+                        detected.append(cand)
+            except Exception:  # noqa: BLE001
+                # Deterministic candidates still succeed even if optional LLM fails
+                pass
+
+        enriched = enrich_candidates_with_acoustics(
+            candidates=detected,
+            job_dir=job_dir,
+            doc=doc,
+            speaker_store=resolved_speakers,
+        )
+        merged = merge_candidates(load_candidates(job_dir), enriched)
+        save_candidates_atomic(job_dir, merged)
+        return merged
+
+    @router.post("/jobs/{job_id}/candidates/{candidate_id}/approve")
+    def approve_job_candidate(
+        job_id: str,
+        candidate_id: str,
+        payload: ApproveCandidateRequest | None = None,
+    ) -> dict[str, Any]:
+        """Human-approved candidate promotion: enroll/reinforce voiceprint, rename transcript, preview past matches."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+
+        job_dir = workspace_dir / "jobs" / job_id
+        transcript_path = job_dir / "transcript.json"
+        if not transcript_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Transkript bulunamadı: {job_id}")
+
+        candidates = load_candidates(job_dir)
+        target_idx = next((i for i, c in enumerate(candidates) if c.candidate_id == candidate_id), -1)
+        if target_idx < 0:
+            raise HTTPException(status_code=404, detail=f"Aday profil bulunamadı: {candidate_id}")
+
+        cand = candidates[target_idx]
+        req = payload or ApproveCandidateRequest()
+        final_name = (req.override_name or cand.suggested_name).strip()
+        if not final_name:
+            raise HTTPException(status_code=400, detail="Onaylanacak konuşmacı adı boş olamaz.")
+
+        profile_data: dict[str, Any] | None = None
+        if req.rename_only:
+            raw = json.loads(transcript_path.read_text(encoding="utf-8"))
+            doc = ensure_transcript_turns(TranscriptDocument.model_validate(raw))
+            updated_doc = rename_speaker_in_transcript(
+                doc,
+                old_name=cand.source_speaker,
+                new_name=final_name,
+            )
+            save_transcript_atomic(transcript_path, updated_doc)
+        else:
+            try:
+                enroll_res = enroll_speaker_from_job(
+                    job=job,
+                    workspace_dir=workspace_dir,
+                    speaker_store=resolved_speakers,
+                    source_speaker=cand.source_speaker,
+                    target_name=final_name,
+                )
+                profile_data = enroll_res["profile"].model_dump()
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Ses profili kaydedilemedi: {exc}",
+                ) from exc
+
+        updated_cand = cand.model_copy(
+            update={"suggested_name": final_name, "status": "approved"}
+        )
+        candidates[target_idx] = updated_cand
+        save_candidates_atomic(job_dir, candidates)
+
+        matching_past_jobs_count = 0
+        matching_past_jobs: list[dict[str, Any]] = []
+        if not req.rename_only:
+            try:
+                preview = rematch_speaker_across_jobs(
+                    workspace_dir=workspace_dir,
+                    job_store=store,
+                    speaker_store=resolved_speakers,
+                    speaker_name=final_name,
+                    dry_run=True,
+                    exclude_job_id=job_id,
+                )
+                matching_past_jobs_count = int(preview["matched_jobs_count"])
+                matching_past_jobs = list(preview["matches"])
+            except Exception:  # noqa: BLE001
+                matching_past_jobs_count = 0
+
+        refreshed_doc = ensure_transcript_turns(
+            TranscriptDocument.model_validate(
+                json.loads(transcript_path.read_text(encoding="utf-8"))
+            )
+        )
+        return {
+            "candidate": updated_cand.model_dump(),
+            "profile": profile_data,
+            "transcript": refreshed_doc.model_dump(),
+            "matching_past_jobs_count": matching_past_jobs_count,
+            "matching_past_jobs": matching_past_jobs,
+        }
+
+    @router.post(
+        "/jobs/{job_id}/candidates/{candidate_id}/reject",
+        response_model=SpeakerCandidate,
+    )
+    def reject_job_candidate(job_id: str, candidate_id: str) -> SpeakerCandidate:
+        """Mark a candidate profile suggestion as rejected."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+
+        job_dir = workspace_dir / "jobs" / job_id
+        candidates = load_candidates(job_dir)
+        target_idx = next((i for i, c in enumerate(candidates) if c.candidate_id == candidate_id), -1)
+        if target_idx < 0:
+            raise HTTPException(status_code=404, detail=f"Aday profil bulunamadı: {candidate_id}")
+
+        rejected = candidates[target_idx].model_copy(update={"status": "rejected"})
+        candidates[target_idx] = rejected
+        save_candidates_atomic(job_dir, candidates)
+        return rejected
 
     @router.post("/jobs/{job_id}/approve", response_model=PromotionResult)
     def approve_job(

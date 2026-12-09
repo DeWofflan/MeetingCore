@@ -19,8 +19,13 @@ from engine.audio.pipeline_local import (
     rename_speaker_in_transcript,
     save_transcript_atomic,
 )
+from engine.audio.speaker_clips import build_speaker_clip, safe_speaker_slug
 from engine.audio.voiceprint import SpeakerProfileStore, load_wav_mono_16k
 
+from engine.audio.process_loopback import (
+    AudioApplicationsResponse,
+    list_audio_applications,
+)
 from engine.audio.recorder import (
     AudioDevicesResponse,
     DualTrackRecorder,
@@ -42,6 +47,8 @@ class RecorderStartRequest(BaseModel):
     title: str | None = None
     mic_device_index: int | None = None
     loopback_device_index: int | None = None
+    target_process_id: int | None = None
+    target_process_name: str | None = None
 
 
 class RecorderStopRequest(BaseModel):
@@ -228,6 +235,34 @@ def create_jobs_router(
             detail=f"Bu iş için oynatılabilir ses dosyası bulunamadı: {job.id}",
         )
 
+    @router.get("/jobs/{job_id}/speakers/{speaker_name}/audio")
+    def get_job_speaker_audio(job_id: str, speaker_name: str) -> FileResponse:
+        """Build (or serve cached) clean non-overlapping audio clip for a single speaker."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        try:
+            clip_path, _dur = build_speaker_clip(
+                job=job,
+                workspace_dir=resolved_workspace,
+                speaker_name=speaker_name,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Konuşmacı ses kesiti üretilemedi: {exc}",
+            ) from exc
+        slug = safe_speaker_slug(speaker_name)
+        return FileResponse(
+            path=clip_path,
+            media_type="audio/wav",
+            filename=f"{job_id}_{slug}.wav",
+        )
+
     @router.get("/jobs/{job_id}/audio")
     def get_job_audio(job_id: str) -> FileResponse:
         """Stream the job's recorded or uploaded WAV audio with Range-seek support."""
@@ -353,15 +388,22 @@ def create_jobs_router(
         deleted = store.delete_job(job_id)
         return {"deleted": deleted, "id": job_id}
 
+    @router.get("/recorder/audio-apps", response_model=AudioApplicationsResponse)
+    def get_recorder_audio_apps() -> AudioApplicationsResponse:
+        """List running communication/browser apps eligible for isolated Process Loopback."""
+        return list_audio_applications()
+
     @router.post("/recorder/start", response_model=RecorderJobResponse)
     def recorder_start(payload: RecorderStartRequest | None = None) -> RecorderJobResponse:
-        """Start dual-track (mic + WASAPI loopback) chunked recording."""
+        """Start dual-track (mic + Process/WASAPI loopback) chunked recording."""
         req = payload or RecorderStartRequest()
         try:
             job, rec_status = recorder.start(
                 title=req.title,
                 mic_device_index=req.mic_device_index,
                 loopback_device_index=req.loopback_device_index,
+                target_process_id=req.target_process_id,
+                target_process_name=req.target_process_name,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

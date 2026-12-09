@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { SpeakerProfile, ToastTone } from "../types";
+import type {
+  RematchAllResponse,
+  SpeakerHistoryResponse,
+  SpeakerProfile,
+  ToastTone,
+} from "../types";
 
 interface VoiceprintsTabProps {
   engineUrl: string;
   connected: boolean;
   onNotify: (text: string, tone?: ToastTone) => void;
+  onOpenMeetingForSpeaker?: (jobId: string, speakerName: string) => void;
 }
 
 const ACCEPTED_AUDIO = ".wav,.mp3,.m4a,.ogg,.flac";
@@ -76,6 +82,7 @@ export default function VoiceprintsTab({
   engineUrl,
   connected,
   onNotify,
+  onOpenMeetingForSpeaker,
 }: VoiceprintsTabProps) {
   const [profiles, setProfiles] = useState<SpeakerProfile[]>([]);
   const [speakerName, setSpeakerName] = useState<string>("");
@@ -83,6 +90,16 @@ export default function VoiceprintsTab({
   const [dragActive, setDragActive] = useState<boolean>(false);
   const [enrolling, setEnrolling] = useState<boolean>(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Cross-meeting Speaker Archive & Batch Past-Meeting Rematch state
+  const [selectedProfile, setSelectedProfile] = useState<SpeakerProfile | null>(null);
+  const [history, setHistory] = useState<SpeakerHistoryResponse | null>(null);
+  const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
+  const [pastMatches, setPastMatches] = useState<{
+    speakerName: string;
+    count: number;
+  } | null>(null);
+  const [rematchingAll, setRematchingAll] = useState<boolean>(false);
 
   // Direct live microphone voiceprint capture
   const [liveRecording, setLiveRecording] = useState<boolean>(false);
@@ -137,6 +154,84 @@ export default function VoiceprintsTab({
     return () => cleanupLiveCapture();
   }, [cleanupLiveCapture]);
 
+  const checkPastMatchesForSpeaker = useCallback(
+    async (name: string) => {
+      if (!engineUrl || !name.trim()) return;
+      try {
+        const res = await fetch(
+          `${engineUrl}/api/speakers/${encodeURIComponent(name)}/rematch-all`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dry_run: true }),
+          },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as RematchAllResponse;
+        if (data.matched_jobs_count > 0) {
+          setPastMatches({ speakerName: name, count: data.matched_jobs_count });
+        } else {
+          setPastMatches((prev) => (prev?.speakerName === name ? null : prev));
+        }
+      } catch {
+        // Non-fatal
+      }
+    },
+    [engineUrl],
+  );
+
+  const loadSpeakerHistory = useCallback(
+    async (profile: SpeakerProfile) => {
+      if (!engineUrl) return;
+      setSelectedProfile(profile);
+      setLoadingHistory(true);
+      try {
+        const res = await fetch(
+          `${engineUrl}/api/speakers/${encodeURIComponent(profile.name)}/history`,
+          { cache: "no-store" },
+        );
+        if (res.ok) {
+          setHistory((await res.json()) as SpeakerHistoryResponse);
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        setLoadingHistory(false);
+      }
+      void checkPastMatchesForSpeaker(profile.name);
+    },
+    [engineUrl, checkPastMatchesForSpeaker],
+  );
+
+  const handleApplyBatchRematch = async (name: string) => {
+    if (!engineUrl) return;
+    setRematchingAll(true);
+    try {
+      const res = await fetch(
+        `${engineUrl}/api/speakers/${encodeURIComponent(name)}/rematch-all`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dry_run: false }),
+        },
+      );
+      if (!res.ok) throw new Error(await readErrorMessage(res));
+      const data = (await res.json()) as RematchAllResponse;
+      setPastMatches(null);
+      onNotify(
+        `Geçmiş ${data.updated_jobs_count} toplantı "${name}" ile güncellendi.`,
+        "success",
+      );
+      if (selectedProfile && selectedProfile.name === name) {
+        await loadSpeakerHistory(selectedProfile);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Toplu güncelleme başarısız oldu.", "error");
+    } finally {
+      setRematchingAll(false);
+    }
+  };
+
   const submitEnrollmentFile = async (name: string, file: File) => {
     setEnrolling(true);
     try {
@@ -158,6 +253,7 @@ export default function VoiceprintsTab({
       setSelectedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
       await loadProfiles();
+      void checkPastMatchesForSpeaker(created.name);
     } catch (err) {
       onNotify(
         err instanceof Error ? `Profil oluşturulamadı: ${err.message}` : "Profil oluşturulamadı.",
@@ -411,6 +507,24 @@ export default function VoiceprintsTab({
             </button>
           </div>
 
+          {pastMatches && (
+            <div className="batch-rematch-strip">
+              <span>
+                Geçmiş <strong>{pastMatches.count}</strong> toplantıda{" "}
+                <strong>{pastMatches.speakerName}</strong> ile eşleşen bilinmeyen sesler bulundu.
+              </span>
+              <button
+                type="button"
+                className="btn-sage"
+                style={{ padding: "5px 11px", fontSize: 12 }}
+                disabled={rematchingAll}
+                onClick={() => void handleApplyBatchRematch(pastMatches.speakerName)}
+              >
+                {rematchingAll ? "Güncelleniyor..." : "Tümünü Güncelle"}
+              </button>
+            </div>
+          )}
+
           {profiles.length === 0 ? (
             <div className="empty-note">
               Henüz kayıtlı ses profili yok. Eşleşmeyen konuşmacılar toplantılarda otomatik olarak
@@ -418,25 +532,116 @@ export default function VoiceprintsTab({
             </div>
           ) : (
             <div>
-              {profiles.map((profile) => (
-                <article key={profile.id} className="voice-row">
-                  <div>
-                    <strong style={{ fontSize: 14.5 }}>{profile.name}</strong>
-                    <p style={{ margin: "3px 0 0", fontSize: 12, color: "var(--ink-muted)" }}>
-                      {profile.sample_count} örnek ·{" "}
-                      <span className="mono-num">{profile.sample_duration_sec.toFixed(1)} sn</span>
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    disabled={deletingId !== null}
-                    onClick={() => void handleDelete(profile)}
+              {profiles.map((profile) => {
+                const isSelected = selectedProfile?.id === profile.id;
+                return (
+                  <article
+                    key={profile.id}
+                    className={`voice-row ${isSelected ? "voice-row-selected" : ""}`}
+                    onClick={() => void loadSpeakerHistory(profile)}
                   >
-                    {deletingId === profile.id ? "Siliniyor..." : "Sil"}
-                  </button>
-                </article>
-              ))}
+                    <div>
+                      <strong style={{ fontSize: 14.5 }}>{profile.name}</strong>
+                      <p style={{ margin: "3px 0 0", fontSize: 12, color: "var(--ink-muted)" }}>
+                        {profile.sample_count} örnek ·{" "}
+                        <span className="mono-num">{profile.sample_duration_sec.toFixed(1)} sn</span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={deletingId !== null}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDelete(profile);
+                        if (isSelected) {
+                          setSelectedProfile(null);
+                          setHistory(null);
+                        }
+                      }}
+                    >
+                      {deletingId === profile.id ? "Siliniyor..." : "Sil"}
+                    </button>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Cross-Meeting Speaker Archive */}
+          {selectedProfile && (
+            <div className="speaker-archive-panel">
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "baseline",
+                  gap: 12,
+                }}
+              >
+                <p className="section-label">{selectedProfile.name} — Toplantı Arşivi</p>
+                {history && (
+                  <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                    {history.total_meetings} toplantı ·{" "}
+                    <span className="mono-num">
+                      {Math.round(history.total_duration_sec)} sn
+                    </span>{" "}
+                    konuşma
+                  </span>
+                )}
+              </div>
+
+              {loadingHistory ? (
+                <div className="empty-note" style={{ padding: "18px 0" }}>
+                  Arşiv yükleniyor...
+                </div>
+              ) : !history || history.meetings.length === 0 ? (
+                <p style={{ margin: 0, fontSize: 13, color: "var(--ink-muted)" }}>
+                  Bu konuşmacıya ait kayıtlı toplantı konuşması henüz yok.
+                </p>
+              ) : (
+                <div>
+                  {history.meetings.map((m) => (
+                    <article key={m.job_id} className="archive-meeting-row">
+                      <div className="archive-meeting-head">
+                        <div>
+                          <strong style={{ fontSize: 13.5 }}>{m.title}</strong>
+                          <span
+                            style={{
+                              marginLeft: 8,
+                              fontSize: 11.5,
+                              color: "var(--ink-faint)",
+                            }}
+                          >
+                            {Math.round(m.speaker_duration_sec)} sn · {m.turn_count} blok
+                          </span>
+                        </div>
+                        {onOpenMeetingForSpeaker && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: "3px 8px", fontSize: 12 }}
+                            onClick={() => onOpenMeetingForSpeaker(m.job_id, selectedProfile.name)}
+                          >
+                            Okuma Sahnesinde Aç →
+                          </button>
+                        )}
+                      </div>
+                      {m.highlights.slice(0, 2).map((h) => (
+                        <div key={h.turn_id} className="archive-quote-line">
+                          <span
+                            className="mono-num"
+                            style={{ fontSize: 11, color: "var(--ink-faint)", marginRight: 6 }}
+                          >
+                            {h.timestamp_range}
+                          </span>
+                          {h.text}
+                        </div>
+                      ))}
+                    </article>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </section>

@@ -24,7 +24,8 @@ SttProvider = Literal["groq", "cloudflare", "openai_compatible", "gemini"]
 MAX_REMOTE_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB chunk split threshold
 DEFAULT_CHUNK_DURATION_SEC = 1800.0  # 30 minutes at 64 kbps (~14.4 MB)
 DEFAULT_REMOTE_MP3_BITRATE = "64k"
-STT_PREPROCESS_AF = "highpass=f=80,lowpass=f=7600,dynaudnorm=f=150:g=15:p=0.9"
+STT_PREPROCESS_AF = "highpass=f=85,lowpass=f=7600,afftdn=nf=-25:tn=1,dynaudnorm=f=200:g=9:m=10:p=0.92:s=5"
+ECAPA_PREPROCESS_AF = "highpass=f=85,lowpass=f=7600,dynaudnorm=f=250:g=11:m=8:p=0.90:s=5"
 
 STT_PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "groq": {
@@ -66,6 +67,7 @@ class SttSettings(BaseModel):
     language: str = "tr"
     vocabulary_prompt: str = ""
     fallback_to_local: bool = True
+    room_acoustics_mode: bool = True
 
 
 class SttSettingsResponse(SttSettings):
@@ -191,15 +193,13 @@ def format_vocabulary_prompt(vocabulary_prompt: str) -> str:
     return f"{prefix} {cleaned}"
 
 
-def preprocess_audio_for_stt(
+def _run_ffmpeg_preprocess(
     wav_path: Path | str,
     output_path: Path | str,
+    *,
+    audio_filter: str,
 ) -> Path:
-    """Create a temporary 16 kHz mono cleaned copy for STT without altering the raw WAV.
-
-    Applies highpass (80 Hz), lowpass (7600 Hz), and dynamic audio normalization
-    (dynaudnorm) to remove low-end rumble and level distant/quiet speakers.
-    """
+    """Create a temporary 16 kHz mono filtered WAV copy without modifying the raw source WAV."""
     src = Path(wav_path)
     dst = Path(output_path)
     if not src.exists():
@@ -218,7 +218,7 @@ def preprocess_audio_for_stt(
         "-i",
         str(src),
         "-af",
-        STT_PREPROCESS_AF,
+        audio_filter,
         "-ac",
         "1",
         "-ar",
@@ -232,6 +232,31 @@ def preprocess_audio_for_stt(
         err = (proc.stderr or "").strip() or f"exit={proc.returncode}"
         raise RemoteSttError(f"FFmpeg akustik ön işleme hatası: {err}")
     return dst
+
+
+def preprocess_audio_for_stt(
+    wav_path: Path | str,
+    output_path: Path | str,
+) -> Path:
+    """Create a temporary 16 kHz mono cleaned copy for STT without altering the raw WAV.
+
+    Applies highpass (85 Hz), lowpass (7600 Hz), gentle FFT denoising (afftdn),
+    and smooth dynamic audio normalization (dynaudnorm) to suppress room noise
+    floor and lift distant/quiet voices without pumping background hiss.
+    """
+    return _run_ffmpeg_preprocess(wav_path, output_path, audio_filter=STT_PREPROCESS_AF)
+
+
+def preprocess_audio_for_voiceprint(
+    wav_path: Path | str,
+    output_path: Path | str,
+) -> Path:
+    """Create a temporary 16 kHz mono gently normalized copy for ECAPA-TDNN extraction.
+
+    Removes 50/60 Hz room hum and levels quiet/distant voices while preserving
+    vocal timbre and leaving the original raw WAV untouched on disk.
+    """
+    return _run_ffmpeg_preprocess(wav_path, output_path, audio_filter=ECAPA_PREPROCESS_AF)
 
 
 @dataclass

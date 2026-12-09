@@ -13,8 +13,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from engine.analysis.live_copilot import LiveCopilotEngine
 from engine.api.preflight import PreflightChecker, PreflightReport
 from engine.api.routes_analysis import create_analysis_router
+from engine.api.routes_copilot import create_copilot_router
 from engine.api.routes_jobs import create_jobs_router
 from engine.api.routes_remote import (
     RemotePinManager,
@@ -23,8 +25,9 @@ from engine.api.routes_remote import (
 )
 from engine.api.routes_settings import create_settings_router
 from engine.api.routes_speakers import create_speakers_router
+from engine.audio.live_stream import LiveAudioTap
 from engine.audio.recorder import DualTrackRecorder
-from engine.audio.stt_remote import RuntimeSecretsStore
+from engine.audio.stt_remote import RuntimeSecretsStore, SttConfigStore
 from engine.audio.voiceprint import SpeakerProfileStore
 from engine.queue.pipeline import AudioPipeline
 from engine.queue.store import JobStore
@@ -114,6 +117,18 @@ def create_app(
         worker=job_worker,
         recordings_root=recordings_root,
     )
+    stt_config_store = SttConfigStore(resolved_workspace)
+    copilot_engine = LiveCopilotEngine(
+        workspace_dir=resolved_workspace,
+        recordings_root=recordings_root,
+    )
+    live_tap = LiveAudioTap(
+        stt_config_store=stt_config_store,
+        secrets_store=secrets_store,
+        on_live_line=copilot_engine.add_live_line,
+    )
+    recorder.attach_live_tap(live_tap)
+    recorder.register_session_hook(copilot_engine)
     pin_manager = RemotePinManager()
     static_remote_dir = project_root / "engine" / "static" / "remote"
 
@@ -125,6 +140,7 @@ def create_app(
         try:
             yield
         finally:
+            live_tap.stop()
             recorder.shutdown()
             job_worker.stop()
 
@@ -141,6 +157,8 @@ def create_app(
     application.state.secrets_store = secrets_store
     application.state.job_worker = job_worker
     application.state.recorder = recorder
+    application.state.copilot_engine = copilot_engine
+    application.state.live_tap = live_tap
     application.state.pin_manager = pin_manager
 
     application.add_middleware(
@@ -189,6 +207,8 @@ def create_app(
         create_speakers_router(
             store=speaker_store,
             model_cache_dir=resolved_workspace / "models" / "ecapa_tdnn",
+            job_store=job_store,
+            workspace_dir=resolved_workspace,
         )
     )
     application.include_router(
@@ -198,6 +218,16 @@ def create_app(
             protocols_dir=project_root / "protocols",
             secrets_store=secrets_store,
             speaker_store=speaker_store,
+        )
+    )
+    application.include_router(
+        create_copilot_router(
+            copilot=copilot_engine,
+            live_tap=live_tap,
+            job_store=job_store,
+            workspace_dir=resolved_workspace,
+            recordings_root=recordings_root,
+            secrets_store=secrets_store,
         )
     )
     application.include_router(

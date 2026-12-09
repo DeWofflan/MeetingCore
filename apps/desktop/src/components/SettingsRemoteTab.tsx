@@ -110,6 +110,7 @@ export default function SettingsRemoteTab({
     language: "tr",
     vocabulary_prompt: "",
     fallback_to_local: true,
+    room_acoustics_mode: true,
     has_runtime_key: false,
   });
   const [sttKeyInput, setSttKeyInput] = useState<string>("");
@@ -224,6 +225,7 @@ export default function SettingsRemoteTab({
           language: stt.language.trim() || "tr",
           vocabulary_prompt: stt.vocabulary_prompt,
           fallback_to_local: stt.fallback_to_local,
+          room_acoustics_mode: stt.room_acoustics_mode ?? true,
         }),
       });
       if (!res.ok) throw new Error(await readErrorMessage(res));
@@ -505,6 +507,21 @@ export default function SettingsRemoteTab({
               </label>
             </>
           )}
+
+          <div className="field-group">
+            <label className="checkbox-line">
+              <input
+                type="checkbox"
+                checked={stt.room_acoustics_mode ?? true}
+                onChange={(e) => setStt({ ...stt, room_acoustics_mode: e.target.checked })}
+              />
+              <span>Oda Modu (Uzak/Çoklu Mikrofon)</span>
+            </label>
+            <span style={{ fontSize: 12, color: "var(--ink-faint)" }}>
+              Yankılı veya uzak oda mikrofonlarında aynı konuşmacının birden fazla kişiye
+              bölünmesini önler.
+            </span>
+          </div>
 
           <div className="field-group">
             <label className="field-label">Özel Terim Sözlüğü (Virgülle ayrılmış)</label>

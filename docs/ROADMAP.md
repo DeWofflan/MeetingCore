@@ -60,4 +60,27 @@ Her faz, kendi doğrulama testi başarıyla geçmeden bir sonraki faza geçilmey
 - [x] Tauri v2 üretim `.exe` derlemesi (`apps/desktop/src-tauri/target/release/meetingcore-desktop.exe`) ve kurulum/MCP dokümantasyonu (`README.md`).
 - [x] **Doğrulama Testi:** `test_phase4_security.py` LAN izolasyon testleri, tüm `pytest` test paketi, `npm run build` ve `cargo build --release` doğrulamasının hatasız geçmesi.
 
+---
+
+## Faz 5 (v0.5 – v0.5.2) — Editoryal Stüdyo, Hibrit Bulut STT ve Akustik İyileştirmeler
+- [x] Kömür & Kâğıt editoryal stüdyo arayüzü, 60 FPS senkron oynatma (aktif konuşma bloğu büyütme + terakota kelime alt çizgisi) ve konuşmacı renkli dalga formu.
+- [x] Hibrit Bulut STT (`Groq`, `Cloudflare`, `Gemini`, `OpenAI-uyumlu`) + otomatik yerel `faster-whisper` yedekleme + özel terim sözlüğü ve dayanıklı parçalı Bağlamsal Onarım (`/api/jobs/{id}/repair`).
+- [x] Uzak/kısık oda mikrofonları için `afftdn` + yumuşak `dynaudnorm` ön işleme, global `scipy` hiyerarşik kümeleme, yetim küme konsolidasyonu, Oda Modu ve sıfır maliyetli `embeddings.npz` yeniden eşleştirme (`/rematch`).
+
+---
+
+## Faz 6 (v0.6) — Uygulama Bazlı Ses Yakalama, Sohbetten Aday Profil Öğrenme ve Kişi Arşivi
+- [x] Windows WASAPI **Process Loopback** ile izole uygulama sesi yakalama (`Discord`, `WhatsApp`, `Chrome/Meet`, `Zoom`, `Teams`) ve desteklenmeyen ortamda cihaz Loopback'e otomatik düşüş.
+- [x] Kişi bazlı çakışmasız temiz ses kesiti üretimi (`GET /api/jobs/{id}/speakers/{name}/audio`) ve toplantıdan ses profili oluşturma / güçlendirme (`POST /api/speakers/enroll-from-job`).
+- [x] İki katmanlı sohbetten isim çıkarımı (deterministik Türkçe kurallar + 3. şahıs koruması + bağlamsal LLM/MCP), 3 kriterli Akustik Baraj ve insan onaylı aday profil akışı (`candidates.json`).
+- [x] Sıfır VRAM toplu geçmiş tarama (`POST /api/speakers/{name}/rematch-all`) ve toplantılar arası kişi arşivi (`GET /api/speakers/{name}/history`).
+
+---
+
+## Faz 7 (v0.7) — Canlı Dinleyen ve Sohbete Anlık Katılan Co-Pilot Asistan
+- [x] Non-blocking taşma korumalı `LiveAudioTap` ve enerji eşikli konuşma parçalayıcı (sessizlikte kota koruması, 0 VRAM bulut canlı döküm).
+- [x] İki katmanlı kayan bellek (kısa bellek + sıkıştırılmış uzun bellek özeti) ve salt-okunur `03_Approved` bilgi tabanı bağlamı.
+- [x] Gürültü engelli (`{"skip": true}`) **Proaktif Nabız** (farklı bakış açısı, çelişki, kör nokta, risk) ve anlık Soru-Cevap / hızlı aksiyonlar (`Son Soruyu Yanıtla`, `Farklı Açı`, `Eksikleri Yakala`).
+- [x] Yalnızca `localhost` erişimine açık `/api/copilot/*` ve `/ws/copilot` uçları, `copilot_notes.json` kalıcılığı, MCP `get_job_transcript` entegrasyonu ve Editoryal Stüdyo yan paneli + toplantı sonrası Asistan Notları çekmecesi.
+
 > *Not:* İlerleyen sürümlerde çekirdek motor koduna dokunulmadan ek `ContextSourcePort` / `ArtifactSinkPort` adaptör eklentileri (Discord, Slack, Notion, Jira) eklenebilir.

@@ -91,12 +91,29 @@ export interface AudioDevicesResponse {
   error: string | null;
 }
 
+export interface AudioAppInfo {
+  pid: number;
+  process_name: string;
+  display_name: string;
+  window_title: string;
+  is_known_comm_app: boolean;
+}
+
+export interface AudioApplicationsResponse {
+  process_loopback_supported: boolean;
+  apps: AudioAppInfo[];
+  error: string | null;
+}
+
 export interface RecorderStatus {
   state: "idle" | "recording" | "paused";
   job_id: string | null;
   title: string | null;
   mic_device_index: number | null;
   loopback_device_index: number | null;
+  capture_mode?: "process_loopback" | "device_loopback" | "mic_only" | "idle";
+  target_process_id?: number | null;
+  target_process_name?: string | null;
   elapsed_sec: number;
   mic_chunks: number;
   loopback_chunks: number;
@@ -111,6 +128,62 @@ export interface SpeakerProfile {
   sample_count: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface SpeakerCandidate {
+  candidate_id: string;
+  source_speaker: string;
+  suggested_name: string;
+  confidence_label: "high" | "medium" | "low";
+  evidence_type: "self_intro" | "address_response" | "context";
+  evidence_timestamp: string;
+  evidence_quote: string;
+  acoustic_clean_seconds: number;
+  acoustic_consistency: number;
+  conflict_with_profile: string | null;
+  acoustic_ready: boolean;
+  status: "pending" | "approved" | "rejected";
+}
+
+export interface RematchMatchItem {
+  job_id: string;
+  title: string;
+  matched_speaker: string;
+  similarity: number;
+  turn_count: number;
+}
+
+export interface RematchAllResponse {
+  speaker_name: string;
+  dry_run: boolean;
+  matched_jobs_count: number;
+  updated_jobs_count: number;
+  matches: RematchMatchItem[];
+}
+
+export interface SpeakerHistoryHighlight {
+  turn_id: string;
+  start: number;
+  timestamp_range: string;
+  text: string;
+}
+
+export interface SpeakerHistoryMeeting {
+  job_id: string;
+  title: string;
+  created_at: string;
+  duration_sec: number;
+  speaker_duration_sec: number;
+  turn_count: number;
+  highlights: SpeakerHistoryHighlight[];
+}
+
+export interface SpeakerHistoryResponse {
+  speaker_name: string;
+  total_meetings: number;
+  total_duration_sec: number;
+  total_turns: number;
+  meetings: SpeakerHistoryMeeting[];
 }
 
 export interface TranscriptWord {
@@ -245,6 +318,7 @@ export interface SttSettings {
   language: string;
   vocabulary_prompt: string;
   fallback_to_local: boolean;
+  room_acoustics_mode?: boolean;
   has_runtime_key?: boolean;
 }
 
@@ -290,4 +364,72 @@ export interface ToastMessage {
   id: string;
   text: string;
   tone: ToastTone;
+}
+
+export type CopilotInsightCategory =
+  | "perspective"
+  | "contradiction"
+  | "blind_spot"
+  | "risk"
+  | "question";
+
+export type CopilotQuickAction =
+  | "answer_last_question"
+  | "alternative_view"
+  | "clarify_decision";
+
+export interface LiveTranscriptLine {
+  id: string;
+  timestamp_sec: number;
+  timestamp_str: string;
+  channel_label: "Sen" | "Karşı Taraf";
+  text: string;
+  detected_intro_name?: string | null;
+}
+
+export interface CopilotInsight {
+  id: string;
+  timestamp_sec: number;
+  timestamp_str: string;
+  category: CopilotInsightCategory;
+  title: string;
+  body: string;
+  suggested_question: string;
+  created_at: string;
+}
+
+export interface CopilotAnswer {
+  id: string;
+  timestamp_sec: number;
+  timestamp_str: string;
+  question: string;
+  quick_action?: CopilotQuickAction | null;
+  answer: string;
+  created_at: string;
+}
+
+export interface CopilotConfig {
+  enabled: boolean;
+  proactive_enabled: boolean;
+  pulse_interval_sec: 45 | 60 | 90;
+}
+
+export interface CopilotState {
+  config: CopilotConfig;
+  active_job_id: string | null;
+  stt_status: string;
+  stt_provider?: string;
+  has_stt_key?: boolean;
+  rolling_summary: string;
+  live_lines: LiveTranscriptLine[];
+  insights: CopilotInsight[];
+  answers: CopilotAnswer[];
+}
+
+export interface CopilotNotesDocument {
+  job_id: string;
+  rolling_summary: string;
+  insights: CopilotInsight[];
+  answers: CopilotAnswer[];
+  updated_at: string;
 }

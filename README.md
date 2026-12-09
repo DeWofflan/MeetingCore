@@ -8,8 +8,10 @@ Toplantı öncesi ham ekip notlarını bağımlılık sırasına göre yapısal 
 
 ## Temel Özellikler
 
-- **Çift Kanallı Yerel Kayıt ve Harici Ses Desteği:** Canlı toplantılarda oda mikrofonu ve sistem sesini (WASAPI Loopback) parçalı (*chunked*) olarak diske kaydeder; ayrıca harici ses dosyalarının (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`) aynı işleme hattına aktarılmasını destekler.
-- **Konuşmacı Profili (*Voiceprint*) Eşleştirme:** `Silero VAD` -> `faster-whisper` -> `ECAPA-TDNN` hattı ile konuşmacıları kayıtlı ekip üyesi isimleriyle eşleştirir.
+- **Çift Kanallı Yerel Kayıt, Uygulama Sesi İzolasyonu ve Harici Ses Desteği:** Canlı toplantılarda oda mikrofonu ve sistem sesini (WASAPI Loopback) veya Windows 10/11 yerleşik **Process Loopback** ile yalnızca seçili uygulamayı (`Discord`, `WhatsApp`, `Meet`, `Zoom`, `Teams`) parçalı (*chunked*) olarak diske kaydeder; harici ses dosyalarını (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`) aynı işleme hattına aktarır.
+- **Hibrit Bulut/Yerel STT & Bağlamsal Onarım:** Yerel `faster-whisper` yanında `Groq`, `Cloudflare`, `Gemini` ve OpenAI-uyumlu bulut STT motorlarını otomatik yerel yedekleme ile destekler; özel terim sözlüğü ve parçalı Bağlamsal Onarım ile fonetik/STT hatalarını ham metni bozmadan düzeltir.
+- **Konuşmacı Profili (*Voiceprint*), Aday Öğrenme ve Kişi Arşivi:** `Silero VAD` -> `STT` -> `ECAPA-TDNN` + global `scipy` kümeleme ve Oda Modu ile konuşmacıları eşleştirir; sohbetten 3. şahıs korumalı ve 3 kriterli Akustik Baraj onaylı aday profil önerileri üretir, 0 VRAM toplu geçmiş tarama (`rematch-all`) ve toplantılar arası kişi arşivi sunar.
+- **Canlı Co-Pilot Asistan (Kayan Bellek + Proaktif Nabız + Anlık Soru-Cevap):** Kaydı bloklamayan `LiveAudioTap`, iki katmanlı kayan bellek ve salt-okunur `03_Approved` bağlamıyla toplantı sırasında yalnızca değerli çelişki/risk/farklı bakış açılarını sunar, anlık soruları yanıtlar ve notları `copilot_notes.json` olarak saklar (yalnızca `localhost` erişimli `/api/copilot/*` ve `/ws/copilot`).
 - **Donanıma Duyarlı Dinamik VRAM Profilleyici (4 GB VRAM Ardışık Yükleme):** Açılışta GPU/CUDA/VRAM ve sistem RAM kaynaklarını tarar (`HardwareProfiler`). 4–6 GB VRAM'li cihazlarda ağır ses modellerini aynı anda bellekte tutmaz; her aşama sonunda modeli bellekten silip (`gc.collect()` + `torch.cuda.empty_cache()`) **ardışık yükleme** (*sequential loading*) ile kararlı çalışır.
 - **Hexagonal Adaptör Mimarisi ve 3 Bölgeli Vault:** Çekirdek motor hiçbir harici aracı doğrudan bilmez. Tüm okumalar `ContextSourcePort`, tüm yazmalar `ArtifactSinkPort` sözleşmeleri üzerinden yapılır. Yerel Obsidian + Git adaptörü 3 güvenli bölge kullanır:
   - `01_Inbox/` — Toplantı öncesi ham notlar ve gündem kaynakları (salt okunur bağlam)
@@ -111,10 +113,12 @@ Herhangi bir standart **MCP (Model Context Protocol)** istemcisinde `engine.mcp.
 
 Sunulan MCP araçları:
 1. `list_ready_jobs` — `READY_FOR_AGENT` durumundaki analiz bekleyen toplantıları listeler.
-2. `get_job_transcript` — Konuşmacı etiketli transkripti ve varsa canlı yer imlerini (`bookmarks.json`) döndürür.
+2. `get_job_transcript` — Konuşmacı etiketli transkripti, canlı yer imlerini (`bookmarks.json`) ve varsa canlı asistan notlarını (`copilot_notes.json`) döndürür.
 3. `get_analysis_protocol` — `protocols/core-protocol.md` ve varsa yerel `protocols/domain-profile.md` içeriğini döndürür.
 4. `read_vault_context` — `01_Inbox/` ve `03_Approved/` bölgelerinden salt okunur bağlam dosyalarını okur.
-5. `submit_staging_analysis` — Doğrulanmış analiz çıktısını yalnızca `02_Staging/` bölgesine `status: draft` olarak yazar.
+5. `submit_repaired_transcript` — Bağlamsal onarım çıktısını `raw_text` alanını koruyarak kaydeder.
+6. `submit_speaker_candidates` — Aday konuşmacı eşleşmelerini 3 kriterli Akustik Baraj'dan geçirip insan onayı için `candidates.json`'a yazar.
+7. `submit_staging_analysis` — Doğrulanmış analiz çıktısını yalnızca `02_Staging/` bölgesine `status: draft` olarak yazar.
 
 ---
 
@@ -137,4 +141,4 @@ Sunulan MCP araçları:
 
 ## Proje Durumu
 
-**Faz 0 – Faz 4 tamamlandı.** Masaüstü üretim `.exe` derlemesi, OS Keychain (Windows Credential Manager), Sistem Tepsisi (*System Tray*), LAN güvenlik sertleştirmesi (`LocalhostOnlyMiddleware`), MCP sunucusu, BYOK Runner ve 3 bölgeli Vault onay akışı tam olarak çalışır durumdadır. Ayrıntılı ilerleme için [docs/ROADMAP.md](docs/ROADMAP.md) belgesine göz atabilirsiniz.
+**v0.7 (Faz 0 – Faz 7) tamamlandı.** Masaüstü üretim `.exe` derlemesi, Editoryal Stüdyo arayüzü (60 FPS senkron oynatma), Hibrit Bulut/Yerel STT, Windows Process Loopback uygulama sesi yakalama, sohbetten aday profil öğrenme ve kişi arşivi, Canlı Co-Pilot Asistan, OS Keychain, Sistem Tepsisi, LAN güvenlik sertleştirmesi, MCP sunucusu, BYOK Runner ve 3 bölgeli Vault onay akışı tam olarak çalışır durumdadır. Ayrıntılı ilerleme için [docs/ROADMAP.md](docs/ROADMAP.md) belgesine göz atabilirsiniz.

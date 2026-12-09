@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { byokSecretKey, getSecret, isTauriRuntime } from "../keychain";
+import LiveCopilotPanel from "./LiveCopilotPanel";
 import type {
+  AudioApplicationsResponse,
   AudioDevicesResponse,
   ByokSettings,
+  CopilotNotesDocument,
   Job,
   JobStatus,
   RecorderStatus,
+  RematchAllResponse,
+  SpeakerCandidate,
   ToastTone,
   TranscriptCorrection,
   TranscriptDocument,
@@ -19,6 +24,8 @@ interface RecordQueueTabProps {
   onNotify: (text: string, tone?: ToastTone) => void;
   onRecordingStateChange: (recording: boolean) => void;
   onJobsUpdated: (jobs: Job[]) => void;
+  pendingOpenJob?: { jobId: string; speakerFilter?: string } | null;
+  onConsumedPendingOpenJob?: () => void;
 }
 
 const ACCEPTED_AUDIO = ".wav,.mp3,.m4a,.ogg,.flac";
@@ -200,10 +207,15 @@ export default function RecordQueueTab({
   onNotify,
   onRecordingStateChange,
   onJobsUpdated,
+  pendingOpenJob,
+  onConsumedPendingOpenJob,
 }: RecordQueueTabProps) {
   const [devices, setDevices] = useState<AudioDevicesResponse | null>(null);
+  const [audioApps, setAudioApps] = useState<AudioApplicationsResponse | null>(null);
   const [selectedMic, setSelectedMic] = useState<string>("");
   const [selectedLoopback, setSelectedLoopback] = useState<string>("");
+  const [channel2Mode, setChannel2Mode] = useState<"device" | "app">("device");
+  const [selectedAppPid, setSelectedAppPid] = useState<string>("");
   const [meetingTitle, setMeetingTitle] = useState<string>("");
   const [autoEnqueue, setAutoEnqueue] = useState<boolean>(true);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState<boolean>(false);
@@ -236,9 +248,27 @@ export default function RecordQueueTab({
   const [reprocessing, setReprocessing] = useState<boolean>(false);
   const [rematchMenuOpen, setRematchMenuOpen] = useState<boolean>(false);
 
-  // Per-speaker filter & Spot Mode state
+  // Per-speaker filter, Spot Mode, Speaker Clip & Identity Candidates state
   const [selectedSpeaker, setSelectedSpeaker] = useState<string | null>(null);
   const [speakerFilterMode, setSpeakerFilterMode] = useState<"only" | "spot">("only");
+  const [candidates, setCandidates] = useState<SpeakerCandidate[]>([]);
+  const [detectingIdentities, setDetectingIdentities] = useState<boolean>(false);
+  const [actingCandidateId, setActingCandidateId] = useState<string | null>(null);
+  const [pastMatchPrompt, setPastMatchPrompt] = useState<{
+    speakerName: string;
+    count: number;
+  } | null>(null);
+  const [batchRematching, setBatchRematching] = useState<boolean>(false);
+  const [enrollingFromJob, setEnrollingFromJob] = useState<boolean>(false);
+  const [enrollNameDraft, setEnrollNameDraft] = useState<string>("");
+  const [showEnrollPrompt, setShowEnrollPrompt] = useState<boolean>(false);
+  const [playingClipSpeaker, setPlayingClipSpeaker] = useState<string | null>(null);
+  const clipAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Live Co-Pilot split panel & saved meeting Co-Pilot notes drawer
+  const [copilotOpen, setCopilotOpen] = useState<boolean>(false);
+  const [jobCopilotNotes, setJobCopilotNotes] = useState<CopilotNotesDocument | null>(null);
+  const [notesDrawerOpen, setNotesDrawerOpen] = useState<boolean>(false);
 
   // Seamless Sticky Audio & 60 FPS Sync state
   const [waveformPeaks, setWaveformPeaks] = useState<number[]>([]);
@@ -265,9 +295,12 @@ export default function RecordQueueTab({
   const loadDevices = useCallback(async () => {
     if (!engineUrl) return;
     try {
-      const res = await fetch(`${engineUrl}/api/audio/devices`, { cache: "no-store" });
-      if (!res.ok) throw new Error(await readErrorMessage(res));
-      const data = (await res.json()) as AudioDevicesResponse;
+      const [devRes, appsRes] = await Promise.all([
+        fetch(`${engineUrl}/api/audio/devices`, { cache: "no-store" }),
+        fetch(`${engineUrl}/api/recorder/audio-apps`, { cache: "no-store" }).catch(() => null),
+      ]);
+      if (!devRes.ok) throw new Error(await readErrorMessage(devRes));
+      const data = (await devRes.json()) as AudioDevicesResponse;
       setDevices(data);
 
       setSelectedMic((prev) => {
@@ -280,6 +313,15 @@ export default function RecordQueueTab({
         const def = data.loopbacks.find((d) => d.is_default) ?? data.loopbacks[0];
         return def ? String(def.index) : "none";
       });
+
+      if (appsRes && appsRes.ok) {
+        const appsData = (await appsRes.json()) as AudioApplicationsResponse;
+        setAudioApps(appsData);
+        setSelectedAppPid((prev) => {
+          if (prev && appsData.apps.some((a) => String(a.pid) === prev)) return prev;
+          return appsData.apps[0] ? String(appsData.apps[0].pid) : "";
+        });
+      }
     } catch (err) {
       onNotify(
         err instanceof Error ? `Ses cihazları alınamadı: ${err.message}` : "Ses cihazları alınamadı.",
@@ -327,49 +369,80 @@ export default function RecordQueueTab({
     return () => window.clearInterval(timer);
   }, [connected, engineUrl, recorder.state, jobs, refreshState]);
 
-  const openReadingView = async (job: Job) => {
-    if (!engineUrl) return;
-    setReadingJob(job);
-    setTranscript(null);
-    setWaveformPeaks([]);
-    setAudioDuration(job.duration_sec || 0);
-    setCurrentTime(0);
-    setIsPlaying(false);
-    setSearchQuery("");
-    setShowRawText(false);
-    setEditingSpeaker(null);
-    setSelectedSpeaker(null);
-    setSpeakerFilterMode("only");
-    setRematchMenuOpen(false);
-    lastScrolledKeyRef.current = "";
-    setLoadingTranscript(true);
-    try {
-      const [tRes, wRes] = await Promise.all([
-        fetch(`${engineUrl}/api/jobs/${job.id}/transcript`, { cache: "no-store" }),
-        fetch(`${engineUrl}/api/jobs/${job.id}/waveform?buckets=140`, { cache: "no-store" }).catch(
-          () => null,
-        ),
-      ]);
-      if (!tRes.ok) throw new Error(await readErrorMessage(tRes));
-      const tData = (await tRes.json()) as TranscriptDocument;
-      setTranscript(tData);
-      if (tData.duration_sec > 0) {
-        setAudioDuration(tData.duration_sec);
-      }
-      if (wRes && wRes.ok) {
-        const wData = (await wRes.json()) as { duration_sec: number; peaks: number[] };
-        setWaveformPeaks(wData.peaks ?? []);
-        if (wData.duration_sec > 0) {
-          setAudioDuration(wData.duration_sec);
+  const openReadingView = useCallback(
+    async (job: Job, initialSpeakerFilter?: string) => {
+      if (!engineUrl) return;
+      setReadingJob(job);
+      setTranscript(null);
+      setWaveformPeaks([]);
+      setCandidates([]);
+      setJobCopilotNotes(null);
+      setNotesDrawerOpen(false);
+      setPastMatchPrompt(null);
+      setShowEnrollPrompt(false);
+      setPlayingClipSpeaker(null);
+      setAudioDuration(job.duration_sec || 0);
+      setCurrentTime(0);
+      setIsPlaying(false);
+      setSearchQuery("");
+      setShowRawText(false);
+      setEditingSpeaker(null);
+      setSelectedSpeaker(initialSpeakerFilter ?? null);
+      setSpeakerFilterMode("only");
+      setRematchMenuOpen(false);
+      lastScrolledKeyRef.current = "";
+      setLoadingTranscript(true);
+      try {
+        const [tRes, wRes, cRes, nRes] = await Promise.all([
+          fetch(`${engineUrl}/api/jobs/${job.id}/transcript`, { cache: "no-store" }),
+          fetch(`${engineUrl}/api/jobs/${job.id}/waveform?buckets=140`, { cache: "no-store" }).catch(
+            () => null,
+          ),
+          fetch(`${engineUrl}/api/jobs/${job.id}/candidates`, { cache: "no-store" }).catch(
+            () => null,
+          ),
+          fetch(`${engineUrl}/api/jobs/${job.id}/copilot-notes`, { cache: "no-store" }).catch(
+            () => null,
+          ),
+        ]);
+        if (!tRes.ok) throw new Error(await readErrorMessage(tRes));
+        const tData = (await tRes.json()) as TranscriptDocument;
+        setTranscript(tData);
+        if (tData.duration_sec > 0) {
+          setAudioDuration(tData.duration_sec);
         }
+        if (wRes && wRes.ok) {
+          const wData = (await wRes.json()) as { duration_sec: number; peaks: number[] };
+          setWaveformPeaks(wData.peaks ?? []);
+          if (wData.duration_sec > 0) {
+            setAudioDuration(wData.duration_sec);
+          }
+        }
+        if (cRes && cRes.ok) {
+          setCandidates((await cRes.json()) as SpeakerCandidate[]);
+        }
+        if (nRes && nRes.ok) {
+          setJobCopilotNotes((await nRes.json()) as CopilotNotesDocument);
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Transkript yüklenemedi.", "error");
+        setReadingJob(null);
+      } finally {
+        setLoadingTranscript(false);
       }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Transkript yüklenemedi.", "error");
-      setReadingJob(null);
-    } finally {
-      setLoadingTranscript(false);
+    },
+    [engineUrl, onNotify],
+  );
+
+  // Deep-link jump from VoiceprintsTab (Speaker Archive -> Meeting Reading View filtered to speaker)
+  useEffect(() => {
+    if (!pendingOpenJob || !jobs.length) return;
+    const match = jobs.find((j) => j.id === pendingOpenJob.jobId);
+    if (match) {
+      void openReadingView(match, pendingOpenJob.speakerFilter);
+      onConsumedPendingOpenJob?.();
     }
-  };
+  }, [pendingOpenJob, jobs, openReadingView, onConsumedPendingOpenJob]);
 
   // 60 FPS smooth playhead animation loop while audio is playing (cleaned up on pause)
   useEffect(() => {
@@ -466,7 +539,12 @@ export default function RecordQueueTab({
       const micIndex = selectedMic && selectedMic !== "none" ? Number(selectedMic) : null;
       const loopbackIndex =
         selectedLoopback && selectedLoopback !== "none" ? Number(selectedLoopback) : null;
-      if (micIndex === null && loopbackIndex === null) {
+      const useAppCapture = channel2Mode === "app" && Boolean(selectedAppPid);
+      const selectedAppObj = useAppCapture
+        ? audioApps?.apps.find((a) => String(a.pid) === selectedAppPid) ?? null
+        : null;
+
+      if (micIndex === null && loopbackIndex === null && !selectedAppObj) {
         throw new Error("En az bir ses kaynağı seçin.");
       }
 
@@ -477,11 +555,18 @@ export default function RecordQueueTab({
           title: meetingTitle.trim() || null,
           mic_device_index: micIndex,
           loopback_device_index: loopbackIndex,
+          target_process_id: selectedAppObj ? selectedAppObj.pid : null,
+          target_process_name: selectedAppObj ? selectedAppObj.display_name : null,
         }),
       });
       if (!res.ok) throw new Error(await readErrorMessage(res));
+      const data = (await res.json()) as { recorder?: RecorderStatus };
       setSourceDrawerOpen(false);
-      onNotify("Kayıt başlatıldı.", "success");
+      if (data.recorder?.capture_mode === "process_loopback" && selectedAppObj) {
+        onNotify(`Kayıt başlatıldı (Uygulama Sesi: ${selectedAppObj.display_name}).`, "success");
+      } else {
+        onNotify("Kayıt başlatıldı.", "success");
+      }
       await refreshState();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Kayıt başlatılamadı.", "error");
@@ -613,13 +698,47 @@ export default function RecordQueueTab({
     if (!readingJob || !engineUrl) return;
     setRepairing(true);
     try {
+      const provider = byokSettings.provider;
+      const modelName = byokSettings.model.trim() || (provider === "ollama" ? "llama3.1" : "llama-3.3-70b-versatile");
+      const baseUrl = byokSettings.baseUrl.trim() || null;
+
       let resolvedKey: string | null = byokSettings.apiKey.trim() || null;
-      if (!resolvedKey && byokSettings.provider !== "ollama" && isTauriRuntime()) {
+      if (!resolvedKey && provider !== "ollama" && isTauriRuntime()) {
         try {
-          const saved = await getSecret(byokSecretKey(byokSettings.provider));
+          const saved = await getSecret(byokSecretKey(provider));
           if (saved && saved.trim()) resolvedKey = saved.trim();
         } catch {
           // Engine RAM store will also be checked
+        }
+      }
+
+      // Verify key presence before firing repair request when a cloud provider is active
+      if (!resolvedKey && provider !== "ollama") {
+        const isLocalEndpoint =
+          provider === "openai_compatible" &&
+          Boolean(baseUrl && /127\.0\.0\.1|localhost|0\.0\.0\.0/i.test(baseUrl));
+        if (!isLocalEndpoint) {
+          let engineHasKey = false;
+          try {
+            const statusRes = await fetch(`${engineUrl}/api/settings/runtime-secrets/status`, {
+              cache: "no-store",
+            });
+            if (statusRes.ok) {
+              const statusData = (await statusRes.json()) as {
+                llm_providers_loaded?: string[];
+              };
+              engineHasKey = Boolean(statusData.llm_providers_loaded?.includes(provider));
+            }
+          } catch {
+            // Let backend perform final validation if status check fails
+          }
+          if (!engineHasKey) {
+            onNotify(
+              `Seçili sağlayıcı (${provider}) için API anahtarı tanımlı değil. Ayarlar → Analiz & LLM bölümünden anahtar ekleyin.`,
+              "error",
+            );
+            return;
+          }
         }
       }
 
@@ -627,9 +746,9 @@ export default function RecordQueueTab({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          provider: byokSettings.provider,
-          model: byokSettings.model.trim() || "llama-3.3-70b-versatile",
-          base_url: byokSettings.baseUrl.trim() || null,
+          provider,
+          model: modelName,
+          base_url: baseUrl,
           api_key: resolvedKey,
           temperature: 0.1,
         }),
@@ -689,6 +808,208 @@ export default function RecordQueueTab({
       onNotify(err instanceof Error ? err.message : "Baştan tarama başlatılamadı.", "error");
     } finally {
       setReprocessing(false);
+    }
+  };
+
+  const handleDetectIdentities = async () => {
+    if (!readingJob || !engineUrl) return;
+    setDetectingIdentities(true);
+    try {
+      let resolvedKey: string | null = byokSettings.apiKey.trim() || null;
+      if (!resolvedKey && byokSettings.provider !== "ollama" && isTauriRuntime()) {
+        try {
+          const saved = await getSecret(byokSecretKey(byokSettings.provider));
+          if (saved && saved.trim()) resolvedKey = saved.trim();
+        } catch {
+          // Optional LLM layer
+        }
+      }
+
+      const res = await fetch(`${engineUrl}/api/jobs/${readingJob.id}/detect-identities`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          use_llm: byokSettings.provider === "ollama" || Boolean(resolvedKey),
+          provider: byokSettings.provider,
+          model: byokSettings.model.trim() || "llama-3.3-70b-versatile",
+          base_url: byokSettings.baseUrl.trim() || null,
+          api_key: resolvedKey,
+        }),
+      });
+      if (!res.ok) throw new Error(await readErrorMessage(res));
+      const list = (await res.json()) as SpeakerCandidate[];
+      setCandidates(list);
+      const pendingCount = list.filter((c) => c.status === "pending").length;
+      if (pendingCount > 0) {
+        onNotify(`${pendingCount} aday konuşmacı eşleşmesi tespit edildi.`, "success");
+      } else {
+        onNotify("Sohbette yeni konuşmacı ismi kanıtı bulunamadı.", "info");
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "İsim tespiti başarısız oldu.", "error");
+    } finally {
+      setDetectingIdentities(false);
+    }
+  };
+
+  const handleApproveCandidate = async (cand: SpeakerCandidate, renameOnly: boolean) => {
+    if (!readingJob || !engineUrl) return;
+    setActingCandidateId(cand.candidate_id);
+    try {
+      const res = await fetch(
+        `${engineUrl}/api/jobs/${readingJob.id}/candidates/${cand.candidate_id}/approve`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rename_only: renameOnly }),
+        },
+      );
+      if (!res.ok) throw new Error(await readErrorMessage(res));
+      const data = (await res.json()) as {
+        candidate: SpeakerCandidate;
+        transcript: TranscriptDocument;
+        matching_past_jobs_count: number;
+      };
+      setTranscript(data.transcript);
+      setCandidates((prev) =>
+        prev.map((item) => (item.candidate_id === cand.candidate_id ? data.candidate : item)),
+      );
+      onNotify(
+        renameOnly
+          ? `"${cand.source_speaker}" bu toplantıda "${cand.suggested_name}" olarak adlandırıldı.`
+          : `"${cand.suggested_name}" ses profili kaydedildi ve toplantı güncellendi.`,
+        "success",
+      );
+      if (!renameOnly && data.matching_past_jobs_count > 0) {
+        setPastMatchPrompt({
+          speakerName: cand.suggested_name,
+          count: data.matching_past_jobs_count,
+        });
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Aday onaylanamadı.", "error");
+    } finally {
+      setActingCandidateId(null);
+    }
+  };
+
+  const handleRejectCandidate = async (cand: SpeakerCandidate) => {
+    if (!readingJob || !engineUrl) return;
+    setActingCandidateId(cand.candidate_id);
+    try {
+      const res = await fetch(
+        `${engineUrl}/api/jobs/${readingJob.id}/candidates/${cand.candidate_id}/reject`,
+        { method: "POST" },
+      );
+      if (!res.ok) throw new Error(await readErrorMessage(res));
+      const updated = (await res.json()) as SpeakerCandidate;
+      setCandidates((prev) =>
+        prev.map((item) => (item.candidate_id === cand.candidate_id ? updated : item)),
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Aday yoksayılamadı.", "error");
+    } finally {
+      setActingCandidateId(null);
+    }
+  };
+
+  const handleBatchRematchSpeaker = async (speakerName: string) => {
+    if (!engineUrl) return;
+    setBatchRematching(true);
+    try {
+      const res = await fetch(
+        `${engineUrl}/api/speakers/${encodeURIComponent(speakerName)}/rematch-all`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dry_run: false }),
+        },
+      );
+      if (!res.ok) throw new Error(await readErrorMessage(res));
+      const data = (await res.json()) as RematchAllResponse;
+      setPastMatchPrompt(null);
+      onNotify(
+        `Geçmiş ${data.updated_jobs_count} toplantı "${speakerName}" ile güncellendi.`,
+        "success",
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Toplu güncelleme başarısız oldu.", "error");
+    } finally {
+      setBatchRematching(false);
+    }
+  };
+
+  const handlePlaySpeakerClip = (speakerName: string) => {
+    if (!readingJob || !engineUrl) return;
+    if (playingClipSpeaker === speakerName && clipAudioRef.current) {
+      clipAudioRef.current.pause();
+      setPlayingClipSpeaker(null);
+      return;
+    }
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
+    }
+    const url = `${engineUrl}/api/jobs/${readingJob.id}/speakers/${encodeURIComponent(speakerName)}/audio`;
+    if (clipAudioRef.current) {
+      clipAudioRef.current.src = url;
+      setPlayingClipSpeaker(speakerName);
+      void clipAudioRef.current.play().catch(() => {
+        setPlayingClipSpeaker(null);
+        onNotify("Konuşmacı ses kesiti oynatılamadı.", "error");
+      });
+    }
+  };
+
+  const handleEnrollSpeakerFromJob = async (sourceSpeaker: string, targetName: string) => {
+    const cleanTarget = targetName.trim();
+    if (!readingJob || !engineUrl || !cleanTarget) return;
+    setEnrollingFromJob(true);
+    try {
+      const res = await fetch(`${engineUrl}/api/speakers/enroll-from-job`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          job_id: readingJob.id,
+          source_speaker: sourceSpeaker,
+          target_name: cleanTarget,
+          mode: "create_or_reinforce",
+        }),
+      });
+      if (!res.ok) throw new Error(await readErrorMessage(res));
+      setShowEnrollPrompt(false);
+      // Reload updated transcript if speaker was renamed
+      const tRes = await fetch(`${engineUrl}/api/jobs/${readingJob.id}/transcript`, {
+        cache: "no-store",
+      });
+      if (tRes.ok) {
+        setTranscript((await tRes.json()) as TranscriptDocument);
+      }
+      setSelectedSpeaker(cleanTarget);
+      onNotify(`"${cleanTarget}" ses profili toplantı sesiyle kaydedildi/güçlendirildi.`, "success");
+
+      // Check past jobs for matches (dry_run)
+      try {
+        const prevRes = await fetch(
+          `${engineUrl}/api/speakers/${encodeURIComponent(cleanTarget)}/rematch-all`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dry_run: true }),
+          },
+        );
+        if (prevRes.ok) {
+          const prevData = (await prevRes.json()) as RematchAllResponse;
+          if (prevData.matched_jobs_count > 0) {
+            setPastMatchPrompt({ speakerName: cleanTarget, count: prevData.matched_jobs_count });
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Ses profiline eklenemedi.", "error");
+    } finally {
+      setEnrollingFromJob(false);
     }
   };
 
@@ -885,6 +1206,13 @@ export default function RecordQueueTab({
           }}
         />
 
+        <audio
+          ref={clipAudioRef}
+          preload="none"
+          onEnded={() => setPlayingClipSpeaker(null)}
+          onError={() => setPlayingClipSpeaker(null)}
+        />
+
         <header className="reader-topbar">
           <div className="reader-topbar-row">
             <div className="btn-row">
@@ -968,6 +1296,28 @@ export default function RecordQueueTab({
                   </div>
                 )}
               </div>
+
+              {jobCopilotNotes &&
+                jobCopilotNotes.insights.length + jobCopilotNotes.answers.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setNotesDrawerOpen(true)}
+                  >
+                    Asistan Notları (
+                    {jobCopilotNotes.insights.length + jobCopilotNotes.answers.length})
+                  </button>
+                )}
+
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={detectingIdentities || loadingTranscript}
+                onClick={() => void handleDetectIdentities()}
+                title="Sohbet bağlamından bilinmeyen konuşmacı isimlerini tespit et"
+              >
+                {detectingIdentities ? "Taranıyor..." : "İsimleri Tespit Et"}
+              </button>
 
               <button
                 type="button"
@@ -1089,25 +1439,31 @@ export default function RecordQueueTab({
             </button>
           </div>
 
-          {/* Per-Speaker Filter Chips & Spot Mode Bar */}
-          {speakerStats.length > 1 && (
+          {/* Per-Speaker Filter Chips, Spot Mode & Clean Clip / Profile Actions */}
+          {speakerStats.length > 0 && (
             <div className="speaker-filter-bar">
               <div className="speaker-chips" role="group" aria-label="Konuşmacı filtresi">
-                <button
-                  type="button"
-                  className={`speaker-chip ${selectedSpeaker === null ? "speaker-chip-active" : ""}`}
-                  onClick={() => setSelectedSpeaker(null)}
-                >
-                  <span>Tümü</span>
-                </button>
+                {speakerStats.length > 1 && (
+                  <button
+                    type="button"
+                    className={`speaker-chip ${selectedSpeaker === null ? "speaker-chip-active" : ""}`}
+                    onClick={() => {
+                      setSelectedSpeaker(null);
+                      setShowEnrollPrompt(false);
+                    }}
+                  >
+                    <span>Tümü</span>
+                  </button>
+                )}
                 {speakerStats.map((sp) => (
                   <button
                     key={sp.name}
                     type="button"
                     className={`speaker-chip ${selectedSpeaker === sp.name ? "speaker-chip-active" : ""}`}
-                    onClick={() =>
-                      setSelectedSpeaker((prev) => (prev === sp.name ? null : sp.name))
-                    }
+                    onClick={() => {
+                      setShowEnrollPrompt(false);
+                      setSelectedSpeaker((prev) => (prev === sp.name ? null : sp.name));
+                    }}
                   >
                     <span className="speaker-chip-dot" style={{ backgroundColor: sp.color }} />
                     <span>{sp.name}</span>
@@ -1117,21 +1473,89 @@ export default function RecordQueueTab({
               </div>
 
               {selectedSpeaker && (
-                <div className="segmented-toggle" role="group" aria-label="Filtre görünüm modu">
+                <div className="btn-row">
                   <button
                     type="button"
-                    className={speakerFilterMode === "only" ? "active" : ""}
-                    onClick={() => setSpeakerFilterMode("only")}
+                    className="player-ctrl-btn"
+                    onClick={() => handlePlaySpeakerClip(selectedSpeaker)}
+                    title="Bu konuşmacının çakışmasız temiz ses kesitini dinle"
                   >
-                    Sadece Bu Kişi
+                    {playingClipSpeaker === selectedSpeaker ? "■ Durdur" : "▶ Sesini Dinle"}
                   </button>
-                  <button
-                    type="button"
-                    className={speakerFilterMode === "spot" ? "active" : ""}
-                    onClick={() => setSpeakerFilterMode("spot")}
-                  >
-                    Spot Modu
-                  </button>
+
+                  {showEnrollPrompt ? (
+                    <form
+                      className="turn-speaker-edit"
+                      style={{ marginBottom: 0 }}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleEnrollSpeakerFromJob(selectedSpeaker, enrollNameDraft);
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="turn-speaker-input"
+                        autoFocus
+                        placeholder="Profil adı..."
+                        value={enrollNameDraft}
+                        disabled={enrollingFromJob}
+                        onChange={(e) => setEnrollNameDraft(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="btn-primary"
+                        style={{ padding: "4px 9px", fontSize: 11.5 }}
+                        disabled={enrollingFromJob || !enrollNameDraft.trim()}
+                      >
+                        {enrollingFromJob ? "Kaydediliyor..." : "Kaydet"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: "4px 7px", fontSize: 11.5 }}
+                        onClick={() => setShowEnrollPrompt(false)}
+                      >
+                        Vazgeç
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      className="player-ctrl-btn"
+                      disabled={enrollingFromJob}
+                      onClick={() => {
+                        const isUnknown = /^(?:konuşmacı|speaker)\s+\d+$/i.test(selectedSpeaker);
+                        if (isUnknown) {
+                          setEnrollNameDraft("");
+                          setShowEnrollPrompt(true);
+                        } else {
+                          void handleEnrollSpeakerFromJob(selectedSpeaker, selectedSpeaker);
+                        }
+                      }}
+                      title="Bu konuşmacının toplantıdaki sesini profiline ekle veya güçlendir"
+                    >
+                      {enrollingFromJob ? "Ekleniyor..." : "+ Ses Profiline Ekle / Güçlendir"}
+                    </button>
+                  )}
+
+                  {speakerStats.length > 1 && (
+                    <div className="segmented-toggle" role="group" aria-label="Filtre görünüm modu">
+                      <button
+                        type="button"
+                        className={speakerFilterMode === "only" ? "active" : ""}
+                        onClick={() => setSpeakerFilterMode("only")}
+                      >
+                        Sadece Bu Kişi
+                      </button>
+                      <button
+                        type="button"
+                        className={speakerFilterMode === "spot" ? "active" : ""}
+                        onClick={() => setSpeakerFilterMode("spot")}
+                      >
+                        Spot Modu
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1179,6 +1603,109 @@ export default function RecordQueueTab({
         </header>
 
         <div className={`reader-body ${isPlaying ? "reader-playing" : ""}`}>
+          {/* Quiet Batch Past-Meeting Rematch Banner */}
+          {pastMatchPrompt && (
+            <div className="batch-rematch-strip" style={{ width: "100%", maxWidth: "72ch" }}>
+              <span>
+                Geçmiş <strong>{pastMatchPrompt.count}</strong> toplantıda{" "}
+                <strong>{pastMatchPrompt.speakerName}</strong> ile eşleşen bilinmeyen sesler bulundu.
+              </span>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn-sage"
+                  style={{ padding: "5px 11px", fontSize: 12 }}
+                  disabled={batchRematching}
+                  onClick={() => void handleBatchRematchSpeaker(pastMatchPrompt.speakerName)}
+                >
+                  {batchRematching ? "Güncelleniyor..." : "Tümünü Güncelle"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ padding: "5px 8px", fontSize: 12 }}
+                  onClick={() => setPastMatchPrompt(null)}
+                >
+                  Kapat
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Editorial Candidate Profile Suggestion Strip */}
+          {candidates.some((c) => c.status === "pending") && (
+            <section className="candidate-strip" aria-label="Aday konuşmacı önerileri">
+              <p className="section-label">Aday Konuşmacı Eşleşmeleri</p>
+              {candidates
+                .filter((c) => c.status === "pending")
+                .map((cand) => {
+                  const busy = actingCandidateId === cand.candidate_id;
+                  const consistencyPct = Math.round((cand.acoustic_consistency || 0) * 100);
+                  return (
+                    <div key={cand.candidate_id} className="candidate-row">
+                      <div className="candidate-info">
+                        <div className="candidate-headline">
+                          <strong>
+                            {cand.source_speaker} → {cand.suggested_name}
+                          </strong>
+                          <span className="mono-num" style={{ fontSize: 11.5, color: "var(--ink-faint)" }}>
+                            {cand.evidence_timestamp}
+                          </span>
+                          {!cand.acoustic_ready && (
+                            <span className="status-text status-text-ochre">
+                              {cand.conflict_with_profile
+                                ? `Çakışma: ${cand.conflict_with_profile}`
+                                : cand.acoustic_clean_seconds < 15
+                                  ? "Kısa ses (<15 sn)"
+                                  : "Düşük tutarlılık"}
+                            </span>
+                          )}
+                        </div>
+                        {cand.evidence_quote && (
+                          <span className="candidate-quote">&ldquo;{cand.evidence_quote}&rdquo;</span>
+                        )}
+                        <div className="candidate-metrics">
+                          <span>{cand.acoustic_clean_seconds.toFixed(1)} sn temiz ses</span>
+                          <span>·</span>
+                          <span>%{consistencyPct} tutarlılık</span>
+                        </div>
+                      </div>
+
+                      <div className="btn-row">
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ padding: "5px 10px", fontSize: 12 }}
+                          disabled={busy}
+                          onClick={() => void handleApproveCandidate(cand, false)}
+                        >
+                          Onayla ve Profili Kaydet
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: "5px 10px", fontSize: 12 }}
+                          disabled={busy}
+                          onClick={() => void handleApproveCandidate(cand, true)}
+                        >
+                          Sadece Bu Toplantıda Adlandır
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: "5px 8px", fontSize: 12 }}
+                          disabled={busy}
+                          onClick={() => void handleRejectCandidate(cand)}
+                        >
+                          Yoksay
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+            </section>
+          )}
+
           {loadingTranscript ? (
             <div className="empty-note">
               <div className="spinner-sm" style={{ margin: "0 auto 10px" }} />
@@ -1218,7 +1745,7 @@ export default function RecordQueueTab({
                       <span
                         key={`${turn.turn_id}-s-${sIdx}`}
                         ref={isSubActive ? activeElementRef : undefined}
-                        className={`subseg-span ${isSubActive ? "subseg-span-active" : ""}`}
+                        className={`subseg-span ${isSubActive ? "subseg-span-active" : ""} ${showWordHighlight ? "subseg-span-has-words" : ""}`}
                         title={`${formatShortTime(sub.start)} — Dinlemek için tıklayın`}
                         onClick={() => seekToTime(sub.start, true)}
                       >
@@ -1338,6 +1865,63 @@ export default function RecordQueueTab({
             </div>
           )}
         </div>
+
+        {/* Saved Meeting Co-Pilot Notes Slide-Over Drawer */}
+        {notesDrawerOpen && jobCopilotNotes && (
+          <div
+            className="drawer-backdrop"
+            onClick={() => setNotesDrawerOpen(false)}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Asistan Notları"
+          >
+            <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+              <div className="drawer-head">
+                <h2 className="editorial-heading" style={{ fontSize: 20 }}>
+                  Asistan Notları
+                </h2>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setNotesDrawerOpen(false)}
+                >
+                  Kapat
+                </button>
+              </div>
+
+              {jobCopilotNotes.insights.map((ins) => (
+                <article key={ins.id} className="copilot-card">
+                  <div className="copilot-card-meta">
+                    <span className="status-text status-text-sage">{ins.category}</span>
+                    <span className="mono-num" style={{ fontSize: 11, color: "var(--ink-faint)" }}>
+                      {ins.timestamp_str}
+                    </span>
+                  </div>
+                  <strong className="copilot-card-title">{ins.title}</strong>
+                  <p className="copilot-card-body">{ins.body}</p>
+                  {ins.suggested_question && (
+                    <p className="copilot-card-question">Soru: {ins.suggested_question}</p>
+                  )}
+                </article>
+              ))}
+
+              {jobCopilotNotes.answers.map((ans) => (
+                <article key={ans.id} className="copilot-card copilot-card-answer">
+                  <div className="copilot-card-meta">
+                    <span className="status-text status-text-muted">Soru &amp; Yanıt</span>
+                    <span className="mono-num" style={{ fontSize: 11, color: "var(--ink-faint)" }}>
+                      {ans.timestamp_str}
+                    </span>
+                  </div>
+                  <strong className="copilot-card-title">{ans.question}</strong>
+                  <p className="copilot-card-body" style={{ whiteSpace: "pre-wrap" }}>
+                    {ans.answer}
+                  </p>
+                </article>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -1349,7 +1933,7 @@ export default function RecordQueueTab({
 
   return (
     <div
-      className={`stage-container-wide ${dragActive ? "ledger-drop-active" : ""}`}
+      className={`studio-with-copilot ${dragActive ? "ledger-drop-active" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
         setDragActive(true);
@@ -1362,6 +1946,7 @@ export default function RecordQueueTab({
         if (file) void uploadFile(file);
       }}
     >
+      <div className="studio-main-pane">
       {/* Top Studio Console */}
       <section className="studio-console">
         <div className="studio-console-row">
@@ -1386,6 +1971,15 @@ export default function RecordQueueTab({
           </div>
 
           <div className="studio-controls-right">
+            <button
+              type="button"
+              className={copilotOpen ? "btn-secondary" : "btn-ghost"}
+              onClick={() => setCopilotOpen((v) => !v)}
+              title="Canlı dinleyen ve anlık yanıt veren asistan panelini aç/kapat"
+            >
+              Canlı Asistan
+            </button>
+
             <span className={`studio-timer ${isRecording ? "studio-timer-live" : ""}`}>
               {formatDuration(recorder.elapsed_sec)}
             </span>
@@ -1463,20 +2057,66 @@ export default function RecordQueueTab({
             </div>
 
             <div className="source-field">
-              <label>Sistem Sesi (Loopback)</label>
-              <select
-                className="studio-select"
-                value={selectedLoopback}
-                onChange={(e) => setSelectedLoopback(e.target.value)}
-                disabled={!devices?.backend_available}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
               >
-                <option value="none">Kapalı</option>
-                {devices?.loopbacks.map((dev) => (
-                  <option key={dev.index} value={String(dev.index)}>
-                    {dev.name} {dev.is_default ? "(Varsayılan)" : ""}
+                <label>Kanal 2 (Karşı Taraf Sesi)</label>
+                <div className="segmented-toggle" role="group" aria-label="Kanal 2 yakalama modu">
+                  <button
+                    type="button"
+                    className={channel2Mode === "device" ? "active" : ""}
+                    onClick={() => setChannel2Mode("device")}
+                  >
+                    Tüm Sistem Sesi
+                  </button>
+                  <button
+                    type="button"
+                    className={channel2Mode === "app" ? "active" : ""}
+                    onClick={() => setChannel2Mode("app")}
+                  >
+                    Uygulama Sesi
+                  </button>
+                </div>
+              </div>
+
+              {channel2Mode === "device" ? (
+                <select
+                  className="studio-select"
+                  value={selectedLoopback}
+                  onChange={(e) => setSelectedLoopback(e.target.value)}
+                  disabled={!devices?.backend_available}
+                >
+                  <option value="none">Kapalı</option>
+                  {devices?.loopbacks.map((dev) => (
+                    <option key={dev.index} value={String(dev.index)}>
+                      {dev.name} {dev.is_default ? "(Varsayılan)" : ""}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <select
+                  className="studio-select"
+                  value={selectedAppPid}
+                  onChange={(e) => setSelectedAppPid(e.target.value)}
+                >
+                  <option value="">
+                    {audioApps?.apps.length
+                      ? "Uygulama seçin (Discord / Meet / WhatsApp)..."
+                      : "Aktif ses uygulaması bulunamadı (Sistem sesine düşer)"}
                   </option>
-                ))}
-              </select>
+                  {audioApps?.apps.map((app) => (
+                    <option key={app.pid} value={String(app.pid)}>
+                      {app.display_name}
+                      {app.window_title ? ` — ${app.window_title}` : ""} (PID {app.pid})
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
 
             <label className="checkbox-line" style={{ paddingBottom: 8 }}>
@@ -1501,9 +2141,20 @@ export default function RecordQueueTab({
         {/* Live One-Tap Bookmark Strip while recording/paused */}
         {!isIdle && (
           <div className="bookmark-strip">
-            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              {isPaused ? "Kayıt duraklatıldı" : "Canlı kayıt sürüyor"} · Anlık yer imi:
-            </span>
+            <div className="btn-row">
+              <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                {isPaused ? "Kayıt duraklatıldı" : "Canlı kayıt sürüyor"} · Anlık yer imi:
+              </span>
+              {recorder.capture_mode && recorder.capture_mode !== "idle" && (
+                <span className="capture-mode-tag">
+                  {recorder.capture_mode === "process_loopback"
+                    ? `Uygulama Sesi${recorder.target_process_name ? ` · ${recorder.target_process_name}` : ""}`
+                    : recorder.capture_mode === "device_loopback"
+                      ? "Sistem Sesi (Loopback)"
+                      : "Sadece Mikrofon"}
+                </span>
+              )}
+            </div>
             <div className="btn-row">
               <button
                 type="button"
@@ -1646,6 +2297,18 @@ export default function RecordQueueTab({
           </div>
         )}
       </section>
+      </div>
+
+      {copilotOpen && (
+        <LiveCopilotPanel
+          engineUrl={engineUrl}
+          connected={connected}
+          isRecording={isRecording}
+          byokSettings={byokSettings}
+          onNotify={onNotify}
+          onClose={() => setCopilotOpen(false)}
+        />
+      )}
     </div>
   );
 }

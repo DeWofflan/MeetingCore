@@ -215,6 +215,7 @@ def test_mcp_tools_end_to_end_and_no_approved_write_tool(tmp_path: Path) -> None
         "get_analysis_protocol",
         "read_vault_context",
         "submit_repaired_transcript",
+        "submit_speaker_candidates",
         "submit_staging_analysis",
     }
 

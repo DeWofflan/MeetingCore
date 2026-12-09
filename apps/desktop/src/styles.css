@@ -12,9 +12,10 @@
   --border-strong: rgba(244, 240, 232, 0.16);
   --ink: #edeae2;
   --ink-reading: #d8d4cb;
-  --ink-passive-play: #858179;
+  --ink-passive-play: #7e7a72;
   --ink-active: #faf8f2;
-  --active-highlight-bg: rgba(250, 248, 242, 0.08);
+  --active-turn-bg: rgba(250, 248, 242, 0.042);
+  --active-highlight-bg: rgba(250, 248, 242, 0.07);
   --ink-muted: #9b968c;
   --ink-faint: #635f57;
   --accent-live: #d95d39;
@@ -45,7 +46,8 @@
   --ink-reading: #262420;
   --ink-passive-play: #8a857c;
   --ink-active: #0e0e0c;
-  --active-highlight-bg: rgba(14, 14, 12, 0.065);
+  --active-turn-bg: rgba(27, 26, 23, 0.04);
+  --active-highlight-bg: rgba(14, 14, 12, 0.06);
   --ink-muted: #646058;
   --ink-faint: #969187;
   --accent-live: #d95d39;
@@ -751,25 +753,37 @@ textarea {
 }
 
 .reader-body {
-  padding: 34px 40px 72px;
+  padding: 34px 48px 72px;
   display: flex;
   flex-direction: column;
   align-items: center;
+  overflow-x: visible;
 }
 
 .reader-column {
   width: 100%;
-  max-width: 70ch;
+  max-width: 72ch;
+  padding-inline: 18px;
+  overflow-x: visible;
   display: flex;
   flex-direction: column;
-  gap: 26px;
+  gap: 16px;
 }
 
 .turn-block {
   display: grid;
-  grid-template-columns: 76px 2px 1fr;
+  grid-template-columns: 76px 3px 1fr;
   gap: 0 16px;
   align-items: stretch;
+  padding: 10px 16px 10px 8px;
+  border-radius: 10px;
+  transform-origin: left center;
+  transform: scale(1);
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity;
 }
 
 .turn-gutter {
@@ -798,8 +812,24 @@ textarea {
 .turn-bar {
   width: 2px;
   border-radius: 2px;
-  opacity: 0.78;
-  transition: width 0.16s ease, opacity 0.16s ease;
+  opacity: 0.72;
+  justify-self: center;
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+}
+
+.reader-playing .turn-block {
+  opacity: 0.72;
+}
+
+.reader-playing .turn-block .turn-paragraph {
+  color: var(--ink-passive-play);
+}
+
+.turn-block-active,
+.reader-playing .turn-block-active {
+  opacity: 1;
+  transform: scale(1.024);
+  background: var(--active-turn-bg);
 }
 
 .turn-block-active .turn-bar {
@@ -807,9 +837,16 @@ textarea {
   opacity: 1;
 }
 
-.turn-block-dimmed {
+.reader-playing .turn-block-active .turn-paragraph,
+.turn-block-active .turn-paragraph {
+  color: var(--ink);
+}
+
+.turn-block-dimmed,
+.reader-playing .turn-block-dimmed {
   opacity: 0.22;
-  transition: opacity 0.18s ease;
+  transform: scale(1);
+  transition: opacity 0.18s ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .turn-time-btn {
@@ -829,11 +866,7 @@ textarea {
   color: var(--accent-live);
 }
 
-/* 60 FPS Zero-Layout-Shift Active Sentence & Word Highlighting */
-
-.reader-playing .turn-paragraph {
-  color: var(--ink-passive-play);
-}
+/* 60 FPS Zero-Layout-Shift Active Turn Scale + Terracotta Word Underline */
 
 .subseg-span {
   cursor: pointer;
@@ -847,7 +880,13 @@ textarea {
 
 .subseg-span-active {
   color: var(--ink-active);
-  background: var(--active-highlight-bg);
+}
+
+.subseg-span-active:not(.subseg-span-has-words) {
+  text-decoration: underline;
+  text-decoration-color: var(--accent-live);
+  text-underline-offset: 4px;
+  text-decoration-thickness: 2px;
 }
 
 .word-span-active {
@@ -855,7 +894,7 @@ textarea {
   text-decoration: underline;
   text-decoration-color: var(--accent-live);
   text-underline-offset: 4px;
-  text-decoration-thickness: 1.5px;
+  text-decoration-thickness: 2px;
 }
 
 /* Speaker Filter Chips & Spot Mode Bar */
@@ -1446,8 +1485,307 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 13px 4px;
+  padding: 13px 10px;
   border-bottom: 1px solid var(--border);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.voice-row:hover {
+  background: var(--bg-hover);
+}
+
+.voice-row-selected {
+  background: var(--bg-active);
+}
+
+/* ── Candidate Identity Suggestion Strip & Batch Rematch Banner ─────────── */
+
+.candidate-strip {
+  width: 100%;
+  max-width: 72ch;
+  margin-bottom: 18px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.candidate-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.candidate-row:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+
+.candidate-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.candidate-headline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.candidate-quote {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
+.candidate-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+
+.batch-rematch-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-left: 3px solid var(--accent-sage);
+  background: var(--bg-subtle);
+  border-radius: 0 7px 7px 0;
+  font-size: 13px;
+}
+
+.capture-mode-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-active);
+  color: var(--ink-muted);
+}
+
+.speaker-archive-panel {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.archive-meeting-row {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.archive-meeting-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.archive-quote-line {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-strong);
+}
+
+/* ── Live Co-Pilot Editorial Split Pane ─────────────────────────────────── */
+
+.studio-with-copilot {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.studio-main-pane {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.copilot-pane {
+  width: 380px;
+  min-width: 340px;
+  max-width: 400px;
+  height: 100%;
+  border-left: 1px solid var(--border);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.copilot-head {
+  padding: 16px 18px 0;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.copilot-head-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.copilot-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.copilot-select {
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--ink);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.copilot-hint-bar {
+  padding: 9px 16px;
+  font-size: 12px;
+  color: var(--accent-ochre);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  line-height: 1.45;
+}
+
+.copilot-feed {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.copilot-card {
+  padding: 11px 13px;
+  border-left: 2.5px solid var(--accent-sage);
+  background: var(--bg-subtle);
+  border-radius: 0 7px 7px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.copilot-card-answer {
+  border-left-color: var(--ink-muted);
+}
+
+.copilot-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.copilot-card-title {
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.35;
+}
+
+.copilot-card-body {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-reading);
+  line-height: 1.55;
+}
+
+.copilot-card-question {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--accent-ochre);
+  line-height: 1.45;
+}
+
+.copilot-footer {
+  padding: 10px 14px 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-canvas);
+}
+
+.copilot-quick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.copilot-input-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-strong);
+  padding: 4px 2px;
+}
+
+.copilot-input {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  outline: none;
+}
+
+.copilot-input::placeholder {
+  color: var(--ink-faint);
+}
+
+.live-feed-line {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.live-feed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 /* ── Slide-Over Drawers (System Preflight & Mobile Remote) ──────────────── */

@@ -26,6 +26,7 @@ from engine.audio.stt_remote import (
     SttSettings,
     format_vocabulary_prompt,
     preprocess_audio_for_stt,
+    preprocess_audio_for_voiceprint,
 )
 from engine.audio.voiceprint import (
     DEFAULT_MATCH_THRESHOLD,
@@ -181,18 +182,32 @@ def clean_hallucinated_repeats(text: str) -> str:
     return _REPEATED_PHRASE_RE.sub(r"\1", cleaned).strip()
 
 
+def _is_garbage_segment(text: str, duration_sec: float) -> bool:
+    """Drop empty, pure-punctuation, or ultra-short broken single-character noise segments."""
+    norm = _normalize_for_dedup(text)
+    if not norm:
+        return True
+    compact = norm.replace(" ", "")
+    if len(compact) <= 1 and duration_sec < 0.35:
+        return True
+    return False
+
+
 def deduplicate_raw_segments(
     segments: list[_RawSegment],
     *,
-    similarity_threshold: float = 0.88,
+    similarity_threshold: float = 0.90,
 ) -> list[_RawSegment]:
-    """Drop consecutive identical or near-identical hallucinated Whisper repetitions."""
+    """Drop garbage micro-fragments and consecutive identical/hallucinated Whisper repetitions."""
     kept: list[_RawSegment] = []
     prev_norm = ""
 
     for seg in segments:
         cleaned_text = clean_hallucinated_repeats(seg.text)
         if not cleaned_text:
+            continue
+        seg_dur = max(0.0, float(seg.end) - float(seg.start))
+        if _is_garbage_segment(cleaned_text, seg_dur):
             continue
         norm = _normalize_for_dedup(cleaned_text)
         if not norm:
@@ -201,9 +216,12 @@ def deduplicate_raw_segments(
         if prev_norm:
             if norm == prev_norm:
                 continue
-            ratio = difflib.SequenceMatcher(None, prev_norm, norm).ratio()
-            if ratio >= similarity_threshold:
-                continue
+            # Only apply fuzzy near-duplicate removal to multi-word/longer hallucinations
+            # so distinct short replies are never mistakenly dropped
+            if len(norm) >= 8 and len(prev_norm) >= 8:
+                ratio = difflib.SequenceMatcher(None, prev_norm, norm).ratio()
+                if ratio >= similarity_threshold:
+                    continue
 
         kept.append(
             _RawSegment(
@@ -344,16 +362,25 @@ def apply_repaired_turns(
     """Apply contextual/semantic repairs to turns while preserving raw_text untouched."""
     doc = ensure_transcript_turns(doc)
     repair_map: dict[str, dict[str, Any]] = {}
+    repair_by_num: dict[int, dict[str, Any]] = {}
     for item in repaired_turns:
         if not isinstance(item, dict):
             continue
-        tid = str(item.get("turn_id") or "").strip()
+        raw_tid = item.get("turn_id")
+        tid = str(raw_tid if raw_tid is not None else "").strip()
         if tid:
             repair_map[tid] = item
+            digits = re.sub(r"\D", "", tid)
+            if digits:
+                repair_by_num[int(digits)] = item
 
     new_turns: list[TranscriptTurn] = []
-    for turn in doc.turns:
+    for idx, turn in enumerate(doc.turns, start=1):
         patch = repair_map.get(turn.turn_id)
+        if patch is None:
+            digits = re.sub(r"\D", "", turn.turn_id)
+            num_key = int(digits) if digits else idx
+            patch = repair_by_num.get(num_key)
         if patch is None:
             new_turns.append(turn)
             continue
@@ -788,11 +815,16 @@ class SequentialLocalAudioPipeline(AudioPipeline):
                     transcribe_kwargs: dict[str, Any] = {
                         "language": detected_language,
                         "vad_filter": True,
-                        "vad_parameters": {"min_silence_duration_ms": 500, "threshold": 0.35},
+                        "vad_parameters": {
+                            "threshold": 0.25,
+                            "min_speech_duration_ms": 150,
+                            "min_silence_duration_ms": 400,
+                            "speech_pad_ms": 300,
+                        },
                         "condition_on_previous_text": False,
                         "word_timestamps": True,
                         "temperature": 0.0,
-                        "no_speech_threshold": 0.65,
+                        "no_speech_threshold": 0.75,
                         "hallucination_silence_threshold": 1.5,
                     }
                     if vocab_prompt:
@@ -988,6 +1020,7 @@ class SequentialLocalAudioPipeline(AudioPipeline):
         if raw_segments:
             enrolled_cache = self.speaker_store.load_embeddings()
             extracted_embeddings: list[np.ndarray | None] = []
+            segment_energies: list[float] = []
             extractor: Any = None
 
             try:
@@ -996,21 +1029,49 @@ class SequentialLocalAudioPipeline(AudioPipeline):
                     extractor.load()
 
                 total_segs = len(raw_segments)
-                for idx, raw_seg in enumerate(raw_segments):
-                    cancel_token.check()
-                    try:
-                        embedding = extractor.extract(
-                            raw_seg.wav_path,
-                            start_sec=raw_seg.start,
-                            end_sec=raw_seg.end,
-                            trim_silence=False,
-                        )
-                        extracted_embeddings.append(l2_normalize(embedding))
-                    except Exception:  # noqa: BLE001
-                        extracted_embeddings.append(None)
+                with tempfile.TemporaryDirectory(prefix="mc_ecapa_prep_") as ecapa_tmp:
+                    ecapa_root = Path(ecapa_tmp)
+                    prepared_wav_cache: dict[Path, Path] = {}
+                    for track_i, unique_wav in enumerate(
+                        dict.fromkeys(seg.wav_path for seg in raw_segments)
+                    ):
+                        try:
+                            prepared_wav_cache[unique_wav] = preprocess_audio_for_voiceprint(
+                                unique_wav,
+                                ecapa_root / str(track_i) / unique_wav.name,
+                            )
+                        except Exception:  # noqa: BLE001
+                            prepared_wav_cache[unique_wav] = unique_wav
 
-                    progress_val = 65 + int(((idx + 1) / total_segs) * 25)
-                    on_progress(min(90, progress_val))
+                    for idx, raw_seg in enumerate(raw_segments):
+                        cancel_token.check()
+                        ecapa_wav = prepared_wav_cache.get(raw_seg.wav_path, raw_seg.wav_path)
+                        seg_energy = 0.0
+                        try:
+                            seg_audio, _ = load_wav_mono_16k(
+                                ecapa_wav,
+                                start_sec=raw_seg.start,
+                                end_sec=raw_seg.end,
+                            )
+                            if seg_audio.size > 0:
+                                seg_energy = float(np.sqrt(np.mean(seg_audio * seg_audio)))
+                        except Exception:  # noqa: BLE001
+                            seg_energy = 0.0
+                        segment_energies.append(seg_energy)
+
+                        try:
+                            embedding = extractor.extract(
+                                ecapa_wav,
+                                start_sec=raw_seg.start,
+                                end_sec=raw_seg.end,
+                                trim_silence=False,
+                            )
+                            extracted_embeddings.append(l2_normalize(embedding))
+                        except Exception:  # noqa: BLE001
+                            extracted_embeddings.append(None)
+
+                        progress_val = 65 + int(((idx + 1) / total_segs) * 25)
+                        on_progress(min(90, progress_val))
             finally:
                 if extractor is not None and hasattr(extractor, "unload"):
                     extractor.unload()
@@ -1019,7 +1080,7 @@ class SequentialLocalAudioPipeline(AudioPipeline):
 
             cancel_token.check()
 
-            # Two-pass global hierarchical clustering (scipy average cosine) on CPU
+            # Two-pass global hierarchical clustering (scipy average cosine) + orphan consolidation
             clustering = cluster_and_match_segments(
                 embeddings=extracted_embeddings,
                 starts=[s.start for s in raw_segments],
@@ -1028,6 +1089,8 @@ class SequentialLocalAudioPipeline(AudioPipeline):
                 enrolled_cache=enrolled_cache,
                 match_threshold=self.match_threshold,
                 min_cluster_duration_sec=MIN_NEW_CLUSTER_DURATION_SEC,
+                room_acoustics_mode=bool(stt_settings.room_acoustics_mode),
+                energies=segment_energies,
             )
 
             for idx, raw_seg in enumerate(raw_segments):

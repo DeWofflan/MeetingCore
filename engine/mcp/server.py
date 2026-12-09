@@ -12,6 +12,15 @@ from engine.adapters.config import VaultConfigStore
 from engine.adapters.obsidian_git import ObsidianGitAdapter
 from engine.adapters.ports import VaultZone, ZoneSecurityError
 from engine.adapters.protocol_loader import ProtocolLoader
+from engine.analysis.identity_extractor import (
+    SpeakerCandidate,
+    enrich_candidates_with_acoustics,
+    load_candidates,
+    merge_candidates,
+    save_candidates_atomic,
+    turkish_title_name,
+)
+from engine.analysis.live_copilot import load_copilot_notes
 from engine.analysis.schemas import GapItem, SelfAuditResult
 from engine.analysis.staging_writer import StagingWriter
 from engine.audio.bookmarks import load_job_bookmarks
@@ -21,6 +30,7 @@ from engine.audio.pipeline_local import (
     ensure_transcript_turns,
     save_transcript_atomic,
 )
+from engine.audio.voiceprint import SpeakerProfileStore
 from engine.queue.models import JobStatus
 from engine.queue.store import JobStore
 
@@ -75,6 +85,7 @@ class MeetingCoreMcpService:
         )
         self._explicit_vault_root = Path(vault_root) if vault_root else None
         self.job_store = JobStore(db_path=self.workspace_dir / "meetingcore.db")
+        self.speaker_store = SpeakerProfileStore(voiceprints_dir=self.workspace_dir / "voiceprints")
         self.config_store = VaultConfigStore(self.workspace_dir)
         self.protocol_loader = ProtocolLoader(self.protocols_dir)
 
@@ -121,6 +132,12 @@ class MeetingCoreMcpService:
         doc_dict = doc.model_dump()
         formatted_text = format_transcript_lines(doc_dict)
         bookmarks = load_job_bookmarks(self.workspace_dir / "recordings", job_id)
+        copilot_notes_doc = load_copilot_notes(self.workspace_dir / "recordings", job_id)
+        copilot_notes = (
+            copilot_notes_doc.model_dump()
+            if (copilot_notes_doc.insights or copilot_notes_doc.answers)
+            else None
+        )
         return {
             "job_id": job.id,
             "title": job.title,
@@ -132,6 +149,7 @@ class MeetingCoreMcpService:
             "turns": doc_dict.get("turns", []),
             "segments": doc_dict.get("segments", []),
             "bookmarks": bookmarks,
+            "copilot_notes": copilot_notes,
         }
 
     def submit_repaired_transcript(
@@ -171,6 +189,80 @@ class MeetingCoreMcpService:
             "repaired": updated.repaired,
             "turns_count": len(updated.turns),
             "corrections_count": corrections_count,
+        }
+
+    def submit_speaker_candidates(
+        self,
+        *,
+        job_id: str,
+        candidates: list[dict[str, Any]] | str,
+    ) -> dict[str, Any]:
+        """Validate & audit candidate speaker identities through the acoustic barrier.
+
+        Security invariant:
+            NEVER writes to SpeakerProfileStore; persists only to
+            ``workspace_data/jobs/{job_id}/candidates.json`` for human approval.
+        """
+        import uuid
+
+        job = self.job_store.get_job(job_id)
+        if job is None:
+            raise ValueError(f"İş bulunamadı: {job_id}")
+
+        job_dir = self.workspace_dir / "jobs" / job_id
+        transcript_path = job_dir / "transcript.json"
+        if not transcript_path.is_file():
+            raise FileNotFoundError(f"Bu iş için henüz transkript üretilmedi: {job_id}")
+
+        parsed: Any = candidates
+        if isinstance(candidates, str):
+            try:
+                parsed = json.loads(candidates)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"candidates geçerli JSON değil: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise ValueError("candidates bir JSON dizisi (list) olmalıdır.")
+
+        raw_doc = json.loads(transcript_path.read_text(encoding="utf-8"))
+        doc = ensure_transcript_turns(TranscriptDocument.model_validate(raw_doc))
+
+        incoming: list[SpeakerCandidate] = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("source_speaker") or "").strip()
+            name = turkish_title_name(str(item.get("suggested_name") or "").strip())
+            if not src or not name:
+                continue
+            conf_raw = str(item.get("confidence_label") or "medium").strip().lower()
+            conf = conf_raw if conf_raw in ("high", "medium", "low") else "medium"
+            ev_raw = str(item.get("evidence_type") or "context").strip().lower()
+            ev_type = ev_raw if ev_raw in ("self_intro", "address_response", "context") else "context"
+            incoming.append(
+                SpeakerCandidate(
+                    candidate_id=str(item.get("candidate_id") or f"cand_{uuid.uuid4().hex[:10]}"),
+                    source_speaker=src,
+                    suggested_name=name,
+                    confidence_label=conf,  # type: ignore[arg-type]
+                    evidence_type=ev_type,  # type: ignore[arg-type]
+                    evidence_timestamp=str(item.get("evidence_timestamp") or "[00:00]").strip(),
+                    evidence_quote=str(item.get("evidence_quote") or "").strip()[:180],
+                    status="pending",
+                )
+            )
+
+        enriched = enrich_candidates_with_acoustics(
+            candidates=incoming,
+            job_dir=job_dir,
+            doc=doc,
+            speaker_store=self.speaker_store,
+        )
+        merged = merge_candidates(load_candidates(job_dir), enriched)
+        save_candidates_atomic(job_dir, merged)
+        return {
+            "job_id": job_id,
+            "candidates_count": len(merged),
+            "candidates": [c.model_dump() for c in merged],
         }
 
     def get_analysis_protocol(self) -> dict[str, Any]:
@@ -297,6 +389,17 @@ def create_mcp_server(
         return service.submit_repaired_transcript(
             job_id=job_id,
             repaired_turns=repaired_turns,
+        )
+
+    @server.tool()
+    def submit_speaker_candidates(
+        job_id: str,
+        candidates: list[dict[str, Any]] | str,
+    ) -> dict[str, Any]:
+        """Submit candidate speaker identities through the acoustic barrier to candidates.json (never directly to SpeakerProfileStore)."""
+        return service.submit_speaker_candidates(
+            job_id=job_id,
+            candidates=candidates,
         )
 
     @server.tool()

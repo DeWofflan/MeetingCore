@@ -20,14 +20,31 @@ const DEFAULT_ENGINE_URL = "http://127.0.0.1:8765";
 
 type ActiveView = "studio" | "review" | "voices" | "settings";
 
-async function resolveEngineUrl(): Promise<string> {
+async function resolveEngineUrl(ensureRunning = false): Promise<string> {
   try {
-    const url = await invoke<string>("get_engine_url");
+    const cmd = ensureRunning ? "ensure_engine_running" : "get_engine_url";
+    const url = await invoke<string>(cmd);
     if (url && url.startsWith("http")) return url;
   } catch {
     // Browser dev fallback
   }
   return DEFAULT_ENGINE_URL;
+}
+
+async function probeHealth(baseUrl: string, timeoutMs = 2000): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${baseUrl}/health`, {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 function checkDotClass(status: CheckStatus | undefined, connected: boolean): string {
@@ -54,6 +71,10 @@ export default function App() {
   const [report, setReport] = useState<PreflightReport | null>(null);
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [pendingReviewCount, setPendingReviewCount] = useState<number>(0);
+  const [pendingOpenJob, setPendingOpenJob] = useState<{
+    jobId: string;
+    speakerFilter?: string;
+  } | null>(null);
 
   // Slide-over Drawers
   const [systemDrawerOpen, setSystemDrawerOpen] = useState<boolean>(false);
@@ -64,21 +85,56 @@ export default function App() {
   // Bottom-right quiet Toast stack
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const [byokSettings, setByokSettings] = useState<ByokSettings>({
-    provider: "groq",
-    model: "llama-3.3-70b-versatile",
-    baseUrl: "https://api.groq.com/openai/v1",
-    apiKey: "",
+  const [byokSettings, setByokSettings] = useState<ByokSettings>(() => {
+    try {
+      const raw = window.localStorage.getItem("mc_byok_profile");
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<ByokSettings>;
+        if (parsed.provider && parsed.model) {
+          return {
+            provider: parsed.provider,
+            model: parsed.model,
+            baseUrl: parsed.baseUrl ?? "",
+            apiKey: "",
+          };
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return {
+      provider: "groq",
+      model: "llama-3.3-70b-versatile",
+      baseUrl: "https://api.groq.com/openai/v1",
+      apiKey: "",
+    };
   });
 
+  // Persist non-secret BYOK profile (provider/model/baseUrl only; apiKey is NEVER stored)
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "mc_byok_profile",
+        JSON.stringify({
+          provider: byokSettings.provider,
+          model: byokSettings.model,
+          baseUrl: byokSettings.baseUrl,
+        }),
+      );
+    } catch {
+      // Ignore storage failures
+    }
+  }, [byokSettings.provider, byokSettings.model, byokSettings.baseUrl]);
+
   const engineUrlRef = useRef<string>("");
+  const bootstrappingRef = useRef<boolean>(false);
 
   const notify = useCallback((text: string, tone: ToastTone = "info") => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 3500);
+    }, tone === "error" ? 5500 : 3500);
   }, []);
 
   useEffect(() => {
@@ -114,46 +170,101 @@ export default function App() {
     }
   }, []);
 
-  const bootstrapEngine = useCallback(async () => {
-    setLoadingPreflight(true);
-    const baseUrl = engineUrlRef.current || (await resolveEngineUrl());
-    if (engineUrlRef.current !== baseUrl) {
-      engineUrlRef.current = baseUrl;
-      setEngineUrl(baseUrl);
-    }
+  const bootstrapEngine = useCallback(
+    async (options?: { forceRestart?: boolean; silent?: boolean }) => {
+      if (bootstrappingRef.current) return;
+      bootstrappingRef.current = true;
+      setLoadingPreflight(true);
 
-    let healthy = false;
-    for (let attempt = 1; attempt <= 45; attempt += 1) {
       try {
-        const res = await fetch(`${baseUrl}/health`, { cache: "no-store" });
-        if (res.ok) {
-          healthy = true;
-          break;
+        let baseUrl = engineUrlRef.current;
+        if (options?.forceRestart) {
+          try {
+            const restartedUrl = await invoke<string>("restart_engine");
+            if (restartedUrl && restartedUrl.startsWith("http")) {
+              baseUrl = restartedUrl;
+            }
+          } catch {
+            // Browser dev fallback
+          }
         }
-      } catch {
-        // Retry until Python sidecar finishes booting
-      }
-      if (attempt < 45) {
-        await new Promise((resolve) => setTimeout(resolve, 450));
-      }
-    }
+        if (!baseUrl) {
+          baseUrl = await resolveEngineUrl(true);
+        }
+        if (engineUrlRef.current !== baseUrl) {
+          engineUrlRef.current = baseUrl;
+          setEngineUrl(baseUrl);
+        }
 
-    if (!healthy) {
-      setConnected(false);
-      setLoadingPreflight(false);
-      notify("Çekirdek motor bağlantısı kurulamadı.", "error");
-      return;
-    }
+        let healthy = false;
+        const maxAttempts = options?.silent ? 5 : 40;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          if (await probeHealth(baseUrl, 1800)) {
+            healthy = true;
+            break;
+          }
+          // After ~5 seconds, ask Tauri sidecar supervisor to revive engine if it exited
+          if (!options?.silent && attempt === 12) {
+            const revivedUrl = await resolveEngineUrl(true);
+            if (revivedUrl && revivedUrl !== baseUrl) {
+              baseUrl = revivedUrl;
+              engineUrlRef.current = baseUrl;
+              setEngineUrl(baseUrl);
+            }
+          }
+          if (attempt < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 450));
+          }
+        }
 
-    setConnected(true);
-    // Sync OS Keychain keys strictly into Python RAM before preflight so STT status is exact
-    await syncAllKeychainSecretsToEngine(baseUrl);
-    await Promise.all([fetchPreflightReport(baseUrl), fetchRemoteInfo(baseUrl)]);
-  }, [fetchPreflightReport, fetchRemoteInfo, notify]);
+        if (!healthy) {
+          setConnected(false);
+          setLoadingPreflight(false);
+          if (!options?.silent) {
+            notify(
+              "Çekirdek motor henüz yanıt vermedi; arka planda otomatik yeniden bağlanılıyor...",
+              "error",
+            );
+          }
+          return;
+        }
+
+        setConnected(true);
+        // Sync OS Keychain keys strictly into Python RAM before preflight so STT status is exact
+        await syncAllKeychainSecretsToEngine(baseUrl);
+        await Promise.all([fetchPreflightReport(baseUrl), fetchRemoteInfo(baseUrl)]);
+      } finally {
+        bootstrappingRef.current = false;
+      }
+    },
+    [fetchPreflightReport, fetchRemoteInfo, notify],
+  );
 
   useEffect(() => {
     void bootstrapEngine();
   }, [bootstrapEngine]);
+
+  // Permanent auto-reconnect when offline + lightweight health watchdog when connected
+  useEffect(() => {
+    const intervalMs = connected ? 12000 : 3500;
+    const timer = window.setInterval(() => {
+      if (bootstrappingRef.current) return;
+      const baseUrl = engineUrlRef.current;
+      if (!connected) {
+        void bootstrapEngine({ silent: true });
+        return;
+      }
+      if (!baseUrl) return;
+      void (async () => {
+        const ok = await probeHealth(baseUrl, 2500);
+        if (!ok) {
+          setConnected(false);
+          void bootstrapEngine({ silent: true });
+        }
+      })();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [connected, bootstrapEngine]);
 
   const handleJobsUpdated = useCallback((jobs: Job[]) => {
     const count = jobs.filter((j) => j.status === "STAGING_READY").length;
@@ -285,6 +396,8 @@ export default function App() {
             onNotify={notify}
             onRecordingStateChange={setIsRecording}
             onJobsUpdated={handleJobsUpdated}
+            pendingOpenJob={pendingOpenJob}
+            onConsumedPendingOpenJob={() => setPendingOpenJob(null)}
           />
         )}
 
@@ -303,6 +416,10 @@ export default function App() {
             engineUrl={engineUrl}
             connected={connected}
             onNotify={notify}
+            onOpenMeetingForSpeaker={(jobId, speakerName) => {
+              setPendingOpenJob({ jobId, speakerFilter: speakerName });
+              setActiveView("studio");
+            }}
           />
         )}
 
@@ -423,11 +540,18 @@ export default function App() {
                   className="btn-secondary"
                   disabled={loadingPreflight}
                   onClick={() => {
-                    if (engineUrl) void fetchPreflightReport(engineUrl);
-                    else void bootstrapEngine();
+                    if (connected && engineUrl) {
+                      void fetchPreflightReport(engineUrl);
+                    } else {
+                      void bootstrapEngine({ forceRestart: true });
+                    }
                   }}
                 >
-                  {loadingPreflight ? "Denetleniyor..." : "Yenile"}
+                  {loadingPreflight
+                    ? "Denetleniyor..."
+                    : connected
+                      ? "Yenile"
+                      : "Motoru Başlat"}
                 </button>
                 <button
                   type="button"
