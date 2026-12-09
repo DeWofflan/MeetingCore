@@ -212,6 +212,41 @@ def probe_wav_duration(wav_path: Path) -> float:
         return 0.0
 
 
+def probe_media_duration(media_path: Path | str) -> float:
+    """Measure exact duration in seconds of any audio file using ffprobe (with WAV fallback)."""
+    path = Path(media_path)
+    if not path.exists():
+        return 0.0
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                val = float(proc.stdout.strip())
+                if val > 0.0:
+                    return round(val, 4)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if path.suffix.lower() == ".wav":
+        return probe_wav_duration(path)
+    return 0.0
+
+
 def convert_to_16k_mono_wav(input_path: Path, output_path: Path) -> Path:
     """Convert any FFmpeg-supported audio file to 16 kHz mono 16-bit PCM WAV."""
     ffmpeg_path = require_ffmpeg()
@@ -326,7 +361,7 @@ def mix_tracks_to_combined(
         "-i",
         str(loopback_wav),
         "-filter_complex",
-        "amix=inputs=2:duration=longest:dropout_transition=0:normalize=0",
+        "[0:a]asetpts=PTS-STARTPTS[a0];[1:a]asetpts=PTS-STARTPTS[a1];[a0][a1]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0",
         "-ac",
         "1",
         "-ar",
@@ -442,9 +477,23 @@ class _TrackCapture:
         chunk_index = 1
         current_wf: wave.Wave_write | None = None
         bytes_in_chunk = 0
+        is_loopback = self.track_name == "loopback"
+        silence_interval_sec = 0.25
+        frame_bytes = self.channels * self.sample_width
+        silence_frames = max(1, int(self.sample_rate * silence_interval_sec))
+        silence_bytes = b"\x00" * (silence_frames * frame_bytes)
         try:
             while True:
-                item = self._queue.get()
+                try:
+                    item = self._queue.get(
+                        timeout=silence_interval_sec if is_loopback else None
+                    )
+                except queue.Empty:
+                    if self._stop_event.is_set():
+                        break
+                    if self.pause_event.is_set():
+                        continue
+                    item = silence_bytes
                 if item is None:
                     break
                 if current_wf is None:

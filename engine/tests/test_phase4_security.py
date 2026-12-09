@@ -68,3 +68,27 @@ def test_lan_client_blocked_on_desktop_endpoints_and_allowed_on_remote(
             snapshot = ws.receive_json()
             assert snapshot["type"] == "status"
             assert "recorder" in snapshot
+
+
+def test_ipv4_mapped_localhost_and_tauri_cors_preflight(tmp_path: Path) -> None:
+    """Verify ::ffff:127.0.0.1 and Tauri v2 desktop CORS preflight succeed."""
+    workspace = tmp_path / "workspace_data"
+    app = create_app(workspace_dir=workspace, start_worker=False)
+
+    with TestClient(app, client=("::ffff:127.0.0.1", 50002)) as mapped_client:
+        res = mapped_client.get(
+            "/health",
+            headers={"Origin": "http://tauri.localhost"},
+        )
+        assert res.status_code == 200
+        assert res.headers.get("access-control-allow-origin") == "http://tauri.localhost"
+
+        opt_res = mapped_client.options(
+            "/api/preflight",
+            headers={
+                "Origin": "https://tauri.localhost",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert opt_res.status_code == 200
+        assert opt_res.headers.get("access-control-allow-origin") == "https://tauri.localhost"

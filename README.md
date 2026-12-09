@@ -77,10 +77,8 @@ npm install
 # Geliştirme modunda çalıştır
 npm run tauri dev
 
-# Üretim .exe derlemesi (tek çalıştırılabilir dosya)
-npm run build
-cd src-tauri
-cargo build --release
+# Üretim .exe derlemesi (tek çalıştırılabilir dosya, gömülü arayüz ile)
+npx tauri build --no-bundle
 # Çıktı: apps/desktop/src-tauri/target/release/meetingcore-desktop.exe
 ```
 

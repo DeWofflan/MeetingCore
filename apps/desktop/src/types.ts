@@ -38,6 +38,11 @@ export interface PreflightReport {
   checks: PreflightCheckItem[];
   hardware: HardwareProfile;
   recommendations: string[];
+  active_stt_mode?: string;
+  active_stt_provider?: string;
+  active_stt_model?: string;
+  active_stt_engine?: string;
+  active_stt_summary?: string;
 }
 
 export type SourceType = "live_dual_track" | "uploaded_file";
@@ -108,6 +113,18 @@ export interface SpeakerProfile {
   updated_at: string;
 }
 
+export interface TranscriptWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
+export interface TranscriptCorrection {
+  original: string;
+  corrected: string;
+  reason: string;
+}
+
 export interface TranscriptSegment {
   start: number;
   end: number;
@@ -116,6 +133,28 @@ export interface TranscriptSegment {
   confidence: number;
   channel: string;
   text: string;
+  words?: TranscriptWord[];
+}
+
+export interface TurnSubSegment {
+  start: number;
+  end: number;
+  text: string;
+  words?: TranscriptWord[];
+}
+
+export interface TranscriptTurn {
+  turn_id: string;
+  start: number;
+  end: number;
+  timestamp_range: string;
+  speaker: string;
+  avg_confidence: number;
+  channel: string;
+  raw_text: string;
+  text: string;
+  corrections: TranscriptCorrection[];
+  segments?: TurnSubSegment[];
 }
 
 export interface TranscriptDocument {
@@ -124,7 +163,15 @@ export interface TranscriptDocument {
   duration_sec: number;
   hardware_tier: string;
   model_used: string;
+  stt_mode?: string;
+  stt_provider?: string;
+  stt_engine_used?: string;
+  stt_fallback_used?: boolean;
+  stt_fallback_reason?: string | null;
+  fallback_reason?: string | null;
+  repaired?: boolean;
   segments: TranscriptSegment[];
+  turns?: TranscriptTurn[];
 }
 
 export type GapSeverity = "low" | "medium" | "high" | "critical";
@@ -186,7 +233,27 @@ export interface VaultConfig {
   zones: string[];
 }
 
-export type ByokProvider = "ollama" | "openai_compatible" | "gemini";
+export type SttMode = "local" | "remote_api";
+export type SttProvider = "groq" | "cloudflare" | "openai_compatible" | "gemini";
+
+export interface SttSettings {
+  mode: SttMode;
+  provider: SttProvider;
+  model: string;
+  base_url: string | null;
+  account_id: string | null;
+  language: string;
+  vocabulary_prompt: string;
+  fallback_to_local: boolean;
+  has_runtime_key?: boolean;
+}
+
+export type ByokProvider =
+  | "groq"
+  | "gemini"
+  | "nvidia_nim"
+  | "openai_compatible"
+  | "ollama";
 
 export interface ByokSettings {
   provider: ByokProvider;
@@ -213,4 +280,14 @@ export interface BookmarkItem {
   note: string;
   source: "desktop" | "remote";
   created_at: string;
+}
+
+export type ThemeMode = "charcoal" | "paper";
+
+export type ToastTone = "info" | "success" | "error";
+
+export interface ToastMessage {
+  id: string;
+  text: string;
+  tone: ToastTone;
 }

@@ -7,10 +7,19 @@ import shutil
 import uuid
 from pathlib import Path
 
+import numpy as np
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from engine.audio.pipeline_local import TranscriptDocument
+from engine.audio.pipeline_local import (
+    TranscriptDocument,
+    ensure_transcript_turns,
+    rematch_job_transcript,
+    rename_speaker_in_transcript,
+    save_transcript_atomic,
+)
+from engine.audio.voiceprint import SpeakerProfileStore, load_wav_mono_16k
 
 from engine.audio.recorder import (
     AudioDevicesResponse,
@@ -48,6 +57,21 @@ class RecorderJobResponse(BaseModel):
     recorder: RecorderStatus
 
 
+class RenameSpeakerRequest(BaseModel):
+    """Payload for atomically renaming a speaker label across a job's transcript."""
+
+    old_name: str
+    new_name: str
+
+
+class WaveformResponse(BaseModel):
+    """Normalized RMS amplitude peaks for editorial waveform visualization."""
+
+    job_id: str
+    duration_sec: float
+    peaks: list[float]
+
+
 def create_jobs_router(
     *,
     store: JobStore,
@@ -55,10 +79,14 @@ def create_jobs_router(
     recorder: DualTrackRecorder,
     recordings_root: Path,
     workspace_dir: Path | None = None,
+    speaker_store: SpeakerProfileStore | None = None,
 ) -> APIRouter:
     """Build the FastAPI router for audio devices, recording, upload, and jobs."""
     router = APIRouter(prefix="/api", tags=["jobs-and-audio"])
     resolved_workspace = workspace_dir or recordings_root.parent
+    resolved_speakers = speaker_store or SpeakerProfileStore(
+        voiceprints_dir=resolved_workspace / "voiceprints"
+    )
 
     @router.get("/audio/devices", response_model=AudioDevicesResponse)
     def get_audio_devices() -> AudioDevicesResponse:
@@ -148,12 +176,149 @@ def create_jobs_router(
             )
         try:
             raw = json.loads(transcript_path.read_text(encoding="utf-8"))
-            return TranscriptDocument.model_validate(raw)
+            doc = TranscriptDocument.model_validate(raw)
+            return ensure_transcript_turns(doc)
         except Exception as exc:
             raise HTTPException(
                 status_code=500,
                 detail=f"Transkript dosyası okunamadı: {exc}",
             ) from exc
+
+    @router.patch("/jobs/{job_id}/speakers", response_model=TranscriptDocument)
+    def rename_job_speaker(
+        job_id: str,
+        payload: RenameSpeakerRequest,
+    ) -> TranscriptDocument:
+        """Atomically rename a speaker across all segments and turns in transcript.json."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        transcript_path = resolved_workspace / "jobs" / job_id / "transcript.json"
+        if not transcript_path.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Bu iş için henüz transkript üretilmedi: {job_id}",
+            )
+        try:
+            raw = json.loads(transcript_path.read_text(encoding="utf-8"))
+            doc = TranscriptDocument.model_validate(raw)
+            updated = rename_speaker_in_transcript(
+                doc,
+                old_name=payload.old_name,
+                new_name=payload.new_name,
+            )
+            save_transcript_atomic(transcript_path, updated)
+            return updated
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Konuşmacı adı güncellenemedi: {exc}",
+            ) from exc
+
+    def _resolve_playable_audio(job: Job) -> Path:
+        for candidate in (job.merged_path, job.mic_path, job.loopback_path):
+            if candidate:
+                p = Path(candidate)
+                if p.is_file():
+                    return p
+        raise HTTPException(
+            status_code=404,
+            detail=f"Bu iş için oynatılabilir ses dosyası bulunamadı: {job.id}",
+        )
+
+    @router.get("/jobs/{job_id}/audio")
+    def get_job_audio(job_id: str) -> FileResponse:
+        """Stream the job's recorded or uploaded WAV audio with Range-seek support."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        audio_path = _resolve_playable_audio(job)
+        return FileResponse(
+            path=audio_path,
+            media_type="audio/wav",
+            filename=f"{job_id}.wav",
+        )
+
+    @router.get("/jobs/{job_id}/waveform", response_model=WaveformResponse)
+    def get_job_waveform(
+        job_id: str,
+        buckets: int = Query(default=140, ge=24, le=400),
+    ) -> WaveformResponse:
+        """Compute normalized RMS amplitude bars for the audio waveform timeline."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        audio_path = _resolve_playable_audio(job)
+        try:
+            audio, sr = load_wav_mono_16k(audio_path)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Ses dalga formu okunamadı: {exc}",
+            ) from exc
+
+        duration_sec = round(float(audio.size) / float(max(sr, 1)), 2) if audio.size else float(job.duration_sec or 0.0)
+        if audio.size == 0:
+            return WaveformResponse(job_id=job_id, duration_sec=duration_sec, peaks=[0.08] * buckets)
+
+        edges = np.linspace(0, audio.size, buckets + 1, dtype=np.int64)
+        rms_vals: list[float] = []
+        for i in range(buckets):
+            start_i = int(edges[i])
+            end_i = max(start_i + 1, int(edges[i + 1]))
+            chunk = audio[start_i:end_i]
+            rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+            rms_vals.append(rms)
+
+        peak_max = max(rms_vals) if rms_vals else 0.0
+        if peak_max > 1e-6:
+            # Mild power curve (0.7) keeps quiet speech visually legible alongside loud peaks
+            normalized = [
+                round(max(0.06, min(1.0, (val / peak_max) ** 0.7)), 3)
+                for val in rms_vals
+            ]
+        else:
+            normalized = [0.08] * buckets
+
+        return WaveformResponse(
+            job_id=job_id,
+            duration_sec=duration_sec,
+            peaks=normalized,
+        )
+
+    @router.post("/jobs/{job_id}/rematch", response_model=TranscriptDocument)
+    def rematch_job_speakers(job_id: str) -> TranscriptDocument:
+        """Zero-cost CPU rematch of saved cluster centroids against current SpeakerProfileStore."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        job_dir = resolved_workspace / "jobs" / job_id
+        try:
+            return rematch_job_transcript(job_dir, resolved_speakers)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Yeniden eşleştirme başarısız oldu: {exc}",
+            ) from exc
+
+    @router.post("/jobs/{job_id}/reprocess", response_model=Job)
+    def reprocess_job(job_id: str) -> Job:
+        """Re-queue an existing job for full STT + voiceprint reprocessing from raw audio."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        _resolve_playable_audio(job)
+        try:
+            updated = worker.enqueue_job(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+        return updated
 
     @router.post("/jobs/{job_id}/enqueue", response_model=Job)
     def enqueue_job(job_id: str) -> Job:

@@ -18,6 +18,8 @@ from engine.audio.vram import release_vram
 ECAPA_SOURCE_REPO = "speechbrain/spkrec-ecapa-voxceleb"
 DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_MATCH_THRESHOLD = 0.45
+MIN_NEW_CLUSTER_DURATION_SEC = 1.8
+POST_MERGE_CLUSTER_THRESHOLD = 0.55
 MIN_SPEECH_SAMPLES = 4000  # 0.25s at 16kHz
 
 
@@ -472,11 +474,15 @@ class SpeakerProfileStore:
         *,
         unknown_clusters: list[UnknownSpeakerCluster] | None = None,
         enrolled_cache: list[tuple[SpeakerProfile, np.ndarray]] | None = None,
+        allow_new_cluster: bool = True,
     ) -> SpeakerMatch:
         """Match an embedding against enrolled profiles, or cluster unknown speakers.
 
         Returns the enrolled team member name when cosine similarity >= threshold.
         Otherwise groups similar unknown segments into ``Konuşmacı 1``, ``Konuşmacı 2``, etc.
+        When ``allow_new_cluster`` is False (e.g. for very short segments < 1.8s), returns
+        an empty speaker label if no enrolled profile or existing cluster matches so the
+        caller can inherit the nearest neighbor speaker.
         """
         query = l2_normalize(embedding)
         enrolled = enrolled_cache if enrolled_cache is not None else self.load_embeddings()
@@ -520,6 +526,14 @@ class SpeakerProfileStore:
                 is_enrolled=False,
             )
 
+        if not allow_new_cluster:
+            return SpeakerMatch(
+                speaker="",
+                speaker_id=None,
+                confidence=round(max(0.0, best_score) if best_score > 0 else 0.0, 4),
+                is_enrolled=False,
+            )
+
         new_label = f"Konuşmacı {len(clusters) + 1}"
         clusters.append(UnknownSpeakerCluster(label=new_label, centroid=query, count=1))
         return SpeakerMatch(
@@ -528,3 +542,323 @@ class SpeakerProfileStore:
             confidence=round(max(0.0, best_score) if best_score > 0 else 0.0, 4),
             is_enrolled=False,
         )
+
+
+def merge_unknown_clusters(
+    clusters: list[UnknownSpeakerCluster],
+    merge_threshold: float = POST_MERGE_CLUSTER_THRESHOLD,
+) -> dict[str, str]:
+    """Post-recording agglomerative merge of unknown speaker clusters.
+
+    Compares mean centroid vectors of unknown clusters; any pair with cosine
+    similarity >= ``merge_threshold`` (default 0.55) is merged into a single
+    cluster. Returns a mapping from original cluster labels to normalized
+    sequential labels (``Konuşmacı 1``, ``Konuşmacı 2``, ...).
+    """
+    if not clusters:
+        return {}
+
+    groups: list[dict[str, Any]] = [
+        {
+            "members": [c.label],
+            "centroid": l2_normalize(c.centroid),
+            "count": max(1, int(c.count)),
+        }
+        for c in clusters
+    ]
+
+    merged = True
+    while merged and len(groups) > 1:
+        merged = False
+        best_pair: tuple[int, int] | None = None
+        best_sim = -1.0
+
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                sim = cosine_similarity(groups[i]["centroid"], groups[j]["centroid"])
+                if sim >= merge_threshold and sim > best_sim:
+                    best_sim = sim
+                    best_pair = (i, j)
+
+        if best_pair is not None:
+            i, j = best_pair
+            g_a = groups[i]
+            g_b = groups[j]
+            total_count = g_a["count"] + g_b["count"]
+            g_a["centroid"] = l2_normalize(
+                (g_a["centroid"] * g_a["count"] + g_b["centroid"] * g_b["count"])
+                / float(total_count)
+            )
+            g_a["count"] = total_count
+            g_a["members"].extend(g_b["members"])
+            groups.pop(j)
+            merged = True
+
+    label_map: dict[str, str] = {}
+    for idx, grp in enumerate(groups, start=1):
+        normalized = f"Konuşmacı {idx}"
+        for old_label in grp["members"]:
+            label_map[old_label] = normalized
+    return label_map
+
+
+@dataclass
+class GlobalClusteringResult:
+    """Output of two-pass global hierarchical clustering + centroid profile matching."""
+
+    labels: list[str]
+    confidences: list[float]
+    segment_cluster_ids: list[int]
+    cluster_ids: np.ndarray
+    cluster_centroids: np.ndarray
+    cluster_first_starts: np.ndarray
+
+
+def match_centroids_against_profiles(
+    cluster_ids: np.ndarray,
+    cluster_centroids: np.ndarray,
+    cluster_first_starts: np.ndarray,
+    enrolled_cache: list[tuple[SpeakerProfile, np.ndarray]],
+    *,
+    threshold: float = DEFAULT_MATCH_THRESHOLD,
+) -> dict[int, tuple[str, float]]:
+    """Match cluster centroids against enrolled SpeakerProfileStore vectors (0 VRAM, CPU-only).
+
+    Unmatched clusters receive sequential labels ('Konuşmacı 1', 'Konuşmacı 2', ...)
+    strictly in chronological order of their first appearance.
+    """
+    order = np.argsort(cluster_first_starts) if cluster_first_starts.size > 0 else np.arange(0)
+    mapping: dict[int, tuple[str, float]] = {}
+    unknown_idx = 1
+
+    for pos in order:
+        cid = int(cluster_ids[pos])
+        centroid = l2_normalize(cluster_centroids[pos])
+
+        best_profile: SpeakerProfile | None = None
+        best_score = -1.0
+        for profile, ref_vec in enrolled_cache:
+            sim = cosine_similarity(centroid, ref_vec)
+            if sim > best_score:
+                best_score = sim
+                best_profile = profile
+
+        if best_profile is not None and best_score >= threshold:
+            mapping[cid] = (best_profile.name, round(max(0.0, best_score), 4))
+        else:
+            mapping[cid] = (f"Konuşmacı {unknown_idx}", round(max(0.0, best_score), 4) if best_score > 0 else 0.0)
+            unknown_idx += 1
+
+    return mapping
+
+
+def _inherit_nearest_speaker(
+    idx: int,
+    starts: list[float],
+    ends: list[float],
+    channels: list[str],
+    labels: list[str],
+    cluster_ids: list[int],
+) -> tuple[str, int]:
+    """Inherit label and cluster_id from the nearest labeled neighbor (same channel first)."""
+    target_mid = (starts[idx] + ends[idx]) * 0.5
+    best_label = ""
+    best_cid = -1
+    best_dist = float("inf")
+
+    for cand_idx, cand_label in enumerate(labels):
+        if cand_idx == idx or not cand_label:
+            continue
+        if channels[cand_idx] != channels[idx]:
+            continue
+        cand_mid = (starts[cand_idx] + ends[cand_idx]) * 0.5
+        dist = abs(cand_mid - target_mid)
+        if dist < best_dist:
+            best_dist = dist
+            best_label = cand_label
+            best_cid = cluster_ids[cand_idx]
+
+    if not best_label:
+        for cand_idx, cand_label in enumerate(labels):
+            if cand_idx == idx or not cand_label:
+                continue
+            cand_mid = (starts[cand_idx] + ends[cand_idx]) * 0.5
+            dist = abs(cand_mid - target_mid)
+            if dist < best_dist:
+                best_dist = dist
+                best_label = cand_label
+                best_cid = cluster_ids[cand_idx]
+
+    return (best_label or "Konuşmacı 1"), best_cid
+
+
+def cluster_and_match_segments(
+    *,
+    embeddings: list[np.ndarray | None],
+    starts: list[float],
+    ends: list[float],
+    channels: list[str],
+    enrolled_cache: list[tuple[SpeakerProfile, np.ndarray]],
+    match_threshold: float = DEFAULT_MATCH_THRESHOLD,
+    cluster_distance_threshold: float | None = None,
+    min_cluster_duration_sec: float = MIN_NEW_CLUSTER_DURATION_SEC,
+) -> GlobalClusteringResult:
+    """Two-pass global hierarchical clustering (scipy average cosine) + centroid matching.
+
+    1. Collects all clean segments with ``duration >= min_cluster_duration_sec`` (1.8s)
+       and clusters their L2-normalized embeddings in a single global pass using
+       ``scipy.cluster.hierarchy`` (cosine distance, average linkage).
+    2. Computes each cluster's L2-normalized centroid and matches it against enrolled
+       profiles; unknown clusters are numbered chronologically ('Konuşmacı 1', ...).
+    3. Short segments (< 1.8s) NEVER open a new cluster; they match an existing cluster
+       or enrolled profile if confident, otherwise inherit the nearest neighbor speaker.
+    """
+    n_total = len(embeddings)
+    if n_total == 0:
+        return GlobalClusteringResult(
+            labels=[],
+            confidences=[],
+            segment_cluster_ids=[],
+            cluster_ids=np.zeros((0,), dtype=np.int32),
+            cluster_centroids=np.zeros((0, 0), dtype=np.float32),
+            cluster_first_starts=np.zeros((0,), dtype=np.float32),
+        )
+
+    dist_thresh = (
+        float(cluster_distance_threshold)
+        if cluster_distance_threshold is not None
+        else max(0.05, min(0.95, 1.0 - float(match_threshold)))
+    )
+
+    durations = [max(0.0, float(e) - float(s)) for s, e in zip(starts, ends)]
+    eligible_indices = [
+        i
+        for i in range(n_total)
+        if embeddings[i] is not None and durations[i] >= min_cluster_duration_sec
+    ]
+
+    # Fallback: if every segment is shorter than 1.8s, allow any valid embedding to form a cluster
+    if not eligible_indices:
+        eligible_indices = [i for i in range(n_total) if embeddings[i] is not None]
+
+    if not eligible_indices:
+        return GlobalClusteringResult(
+            labels=["Konuşmacı 1"] * n_total,
+            confidences=[0.0] * n_total,
+            segment_cluster_ids=[-1] * n_total,
+            cluster_ids=np.zeros((0,), dtype=np.int32),
+            cluster_centroids=np.zeros((0, 0), dtype=np.float32),
+            cluster_first_starts=np.zeros((0,), dtype=np.float32),
+        )
+
+    from scipy.cluster.hierarchy import fcluster, linkage  # noqa: PLC0415
+    from scipy.spatial.distance import pdist  # noqa: PLC0415
+
+    norm_eligible = [l2_normalize(embeddings[i]) for i in eligible_indices]  # type: ignore[arg-type]
+    emb_dim = int(norm_eligible[0].size)
+
+    if len(eligible_indices) == 1:
+        raw_assignments = np.array([1], dtype=np.int32)
+    else:
+        mat = np.vstack(norm_eligible).astype(np.float64)
+        dists = pdist(mat, metric="cosine")
+        dists = np.nan_to_num(dists, nan=1.0, posinf=2.0, neginf=0.0)
+        dists = np.clip(dists, 0.0, 2.0)
+        z_mat = linkage(dists, method="average")
+        raw_assignments = fcluster(z_mat, t=dist_thresh, criterion="distance").astype(np.int32)
+
+    # Group eligible indices by raw cluster id, then order clusters chronologically by first start
+    raw_groups: dict[int, list[int]] = {}
+    for pos, seg_idx in enumerate(eligible_indices):
+        raw_cid = int(raw_assignments[pos])
+        raw_groups.setdefault(raw_cid, []).append(seg_idx)
+
+    sorted_groups = sorted(
+        raw_groups.values(),
+        key=lambda members: min(starts[m] for m in members),
+    )
+
+    k_clusters = len(sorted_groups)
+    cluster_ids_arr = np.arange(k_clusters, dtype=np.int32)
+    cluster_centroids = np.zeros((k_clusters, emb_dim), dtype=np.float32)
+    cluster_first_starts = np.zeros((k_clusters,), dtype=np.float32)
+
+    seg_cluster_ids = [-1] * n_total
+    for cid, members in enumerate(sorted_groups):
+        vecs = [l2_normalize(embeddings[m]) for m in members if embeddings[m] is not None]  # type: ignore[arg-type]
+        centroid = l2_normalize(np.mean(np.vstack(vecs), axis=0))
+        cluster_centroids[cid] = centroid
+        cluster_first_starts[cid] = float(min(starts[m] for m in members))
+        for m in members:
+            seg_cluster_ids[m] = cid
+
+    centroid_matches = match_centroids_against_profiles(
+        cluster_ids_arr,
+        cluster_centroids,
+        cluster_first_starts,
+        enrolled_cache,
+        threshold=match_threshold,
+    )
+
+    labels = [""] * n_total
+    confidences = [0.0] * n_total
+
+    for seg_idx in eligible_indices:
+        cid = seg_cluster_ids[seg_idx]
+        lbl, conf = centroid_matches[cid]
+        labels[seg_idx] = lbl
+        confidences[seg_idx] = conf
+
+    # Assign short (< 1.8s) or non-eligible segments without EVER creating a new cluster
+    for seg_idx in range(n_total):
+        if labels[seg_idx]:
+            continue
+        emb = embeddings[seg_idx]
+        if emb is not None and k_clusters > 0:
+            query = l2_normalize(emb)
+            # Check enrolled profiles first
+            best_prof_name = ""
+            best_prof_sim = -1.0
+            for prof, ref_vec in enrolled_cache:
+                sim = cosine_similarity(query, ref_vec)
+                if sim > best_prof_sim:
+                    best_prof_sim = sim
+                    best_prof_name = prof.name
+            # Check existing cluster centroids
+            best_cid = -1
+            best_c_sim = -1.0
+            for cid in range(k_clusters):
+                sim = cosine_similarity(query, cluster_centroids[cid])
+                if sim > best_c_sim:
+                    best_c_sim = sim
+                    best_cid = cid
+
+            if best_prof_sim >= match_threshold and best_prof_sim >= best_c_sim:
+                labels[seg_idx] = best_prof_name
+                confidences[seg_idx] = round(max(0.0, best_prof_sim), 4)
+                # Link to matching cluster if one has the same speaker label
+                if best_cid >= 0 and centroid_matches[best_cid][0] == best_prof_name:
+                    seg_cluster_ids[seg_idx] = best_cid
+                continue
+            if best_cid >= 0 and best_c_sim >= match_threshold:
+                lbl, _ = centroid_matches[best_cid]
+                labels[seg_idx] = lbl
+                confidences[seg_idx] = round(max(0.0, best_c_sim), 4)
+                seg_cluster_ids[seg_idx] = best_cid
+                continue
+
+        inherited_label, inherited_cid = _inherit_nearest_speaker(
+            seg_idx, starts, ends, channels, labels, seg_cluster_ids
+        )
+        labels[seg_idx] = inherited_label
+        seg_cluster_ids[seg_idx] = inherited_cid
+        confidences[seg_idx] = 0.0
+
+    return GlobalClusteringResult(
+        labels=labels,
+        confidences=confidences,
+        segment_cluster_ids=seg_cluster_ids,
+        cluster_ids=cluster_ids_arr,
+        cluster_centroids=cluster_centroids,
+        cluster_first_starts=cluster_first_starts,
+    )

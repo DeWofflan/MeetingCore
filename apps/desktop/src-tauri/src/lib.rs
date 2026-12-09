@@ -233,12 +233,12 @@ fn toggle_main_window(app: &tauri::AppHandle) {
 }
 
 fn select_available_port() -> u16 {
-    if let Ok(listener) = TcpListener::bind(("127.0.0.1", DEFAULT_PORT)) {
+    if let Ok(listener) = TcpListener::bind(("0.0.0.0", DEFAULT_PORT)) {
         drop(listener);
         return DEFAULT_PORT;
     }
 
-    TcpListener::bind(("127.0.0.1", 0))
+    TcpListener::bind(("0.0.0.0", 0))
         .and_then(|listener| listener.local_addr())
         .map(|addr| addr.port())
         .unwrap_or(DEFAULT_PORT)
@@ -251,14 +251,14 @@ fn has_engine_entrypoint(dir: &Path) -> bool {
 fn resolve_project_root() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
             candidates.push(ancestor.to_path_buf());
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors() {
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
             candidates.push(ancestor.to_path_buf());
         }
     }
@@ -298,6 +298,8 @@ fn spawn_python_engine(port: u16) -> Option<Child> {
     let mut cmd = Command::new(python_bin);
     cmd.current_dir(&project_root)
         .env("MEETINGCORE_PORT", port.to_string())
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONUNBUFFERED", "1")
         .args([
             "-m",
             "uvicorn",

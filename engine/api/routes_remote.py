@@ -138,7 +138,9 @@ def is_localhost_host(host: str | None) -> bool:
     normalized = host.strip().lower()
     if normalized in LOCALHOST_HOSTS:
         return True
-    if normalized.startswith("::ffff:127."):
+    if normalized == "0:0:0:0:0:0:0:1":
+        return True
+    if normalized.startswith("127.") or normalized.startswith("::ffff:127."):
         return True
     return False
 

@@ -16,8 +16,16 @@ from engine.analysis.schemas import (
     SelfAuditResult,
 )
 
-ByokProvider = Literal["openai_compatible", "gemini", "ollama"]
+ByokProvider = Literal["groq", "gemini", "nvidia_nim", "openai_compatible", "ollama"]
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
+
+BYOK_PROVIDER_BASE_URLS: dict[str, str] = {
+    "groq": "https://api.groq.com/openai/v1",
+    "nvidia_nim": "https://integrate.api.nvidia.com/v1",
+    "openai_compatible": "https://api.openai.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "ollama": "http://127.0.0.1:11434",
+}
 
 
 class ByokConfigurationError(ValueError):
@@ -86,9 +94,11 @@ class ByokRunner:
         self._external_client = http_client
 
     def _validate_config(self) -> None:
-        if self.config.provider == "gemini" and not (self.config.api_key or "").strip():
+        if self.config.provider in {"gemini", "groq", "nvidia_nim"} and not (
+            self.config.api_key or ""
+        ).strip():
             raise ByokConfigurationError(
-                "Gemini sağlayıcısı için API anahtarı gereklidir."
+                f"{self.config.provider} sağlayıcısı için API anahtarı gereklidir."
             )
         if self.config.provider == "openai_compatible":
             base = (self.config.base_url or "https://api.openai.com/v1").strip()
@@ -114,7 +124,7 @@ class ByokRunner:
         system_prompt: str,
         user_prompt: str,
     ) -> str:
-        if self.config.provider == "openai_compatible":
+        if self.config.provider in {"openai_compatible", "groq", "nvidia_nim"}:
             return self._call_openai_compatible(client, system_prompt, user_prompt)
         if self.config.provider == "gemini":
             return self._call_gemini(client, system_prompt, user_prompt)
@@ -126,7 +136,10 @@ class ByokRunner:
         system_prompt: str,
         user_prompt: str,
     ) -> str:
-        base_url = (self.config.base_url or "https://api.openai.com/v1").rstrip("/")
+        default_base = BYOK_PROVIDER_BASE_URLS.get(
+            self.config.provider, "https://api.openai.com/v1"
+        )
+        base_url = (self.config.base_url or default_base).rstrip("/")
         url = f"{base_url}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
@@ -297,3 +310,60 @@ class ByokRunner:
             provider=self.config.provider,
             model=self.config.model,
         )
+
+    def repair_transcript(
+        self,
+        *,
+        turns: list[dict[str, Any]],
+        vocabulary_prompt: str = "",
+        speakers: list[str] | None = None,
+        approved_context: str = "",
+    ) -> list[dict[str, Any]]:
+        """Contextually repair phonetic/STT distortions in grouped transcript turns.
+
+        Never summarizes or drops content; returns per-turn repaired text and an
+        explicit corrections list ([{original, corrected, reason}]).
+        """
+        if not turns:
+            return []
+
+        system_prompt = (
+            "Sen MeetingCore Bağlamsal Transkript Onarım uzmanısın. "
+            "Yalnızca fonetik/STT kaynaklı kelime bozulmalarını, yanlış yazılmış özel isimleri, "
+            "teknik terimleri ve yutulmuş ekleri bağlamdan çıkararak düzelt. "
+            "Konuşmacının anlamını değiştirme, özetleme yapma ve yeni bilgi uydurma. "
+            "Yalnızca geçerli JSON üret."
+        )
+        compact_turns = [
+            {
+                "turn_id": t.get("turn_id"),
+                "speaker": t.get("speaker"),
+                "raw_text": t.get("raw_text") or t.get("text") or "",
+            }
+            for t in turns
+        ]
+        user_prompt = (
+            "Aşağıdaki konuşma bloklarını (turns) özel sözlük, konuşmacı listesi ve onaylı bağlam "
+            "ışığında onar. Her değişiklik için `corrections` dizisinde original, corrected ve reason yaz.\n\n"
+            "Beklenen JSON şeması:\n"
+            "{\n"
+            '  "repaired_turns": [\n'
+            "    {\n"
+            '      "turn_id": "turn_001",\n'
+            '      "repaired_text": "düzeltilmiş metin",\n'
+            '      "corrections": [{"original": "eski", "corrected": "yeni", "reason": "kısa gerekçe"}]\n'
+            "    }\n"
+            "  ]\n"
+            "}\n\n"
+            f"Özel Terim Sözlüğü: {vocabulary_prompt.strip() or '(Yok)'}\n"
+            f"Kayıtlı Konuşmacılar: {', '.join(speakers or []) or '(Yok)'}\n"
+            f"Onaylı Bağlam Özeti: {approved_context[:2500] if approved_context else '(Yok)'}\n\n"
+            f"Konuşma Blokları (JSON):\n{json.dumps(compact_turns, ensure_ascii=False, indent=2)}"
+        )
+
+        raw = self._call_llm(system_prompt, user_prompt)
+        parsed = _extract_json_payload(raw)
+        repaired_turns = parsed.get("repaired_turns")
+        if not isinstance(repaired_turns, list):
+            raise ByokExecutionError("LLM onarım yanıtı 'repaired_turns' dizisi içermiyor.")
+        return [item for item in repaired_turns if isinstance(item, dict)]

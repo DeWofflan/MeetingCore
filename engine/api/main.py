@@ -21,8 +21,10 @@ from engine.api.routes_remote import (
     create_remote_router,
     is_localhost_host,
 )
+from engine.api.routes_settings import create_settings_router
 from engine.api.routes_speakers import create_speakers_router
 from engine.audio.recorder import DualTrackRecorder
+from engine.audio.stt_remote import RuntimeSecretsStore
 from engine.audio.voiceprint import SpeakerProfileStore
 from engine.queue.pipeline import AudioPipeline
 from engine.queue.store import JobStore
@@ -64,6 +66,11 @@ class LocalhostOnlyMiddleware:
         client = scope.get("client")
         client_host = client[0] if client else None
         path = scope.get("path", "")
+        method = str(scope.get("method", "")).upper()
+
+        if scope_type == "http" and method == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
 
         if not is_localhost_host(client_host) and not _is_lan_allowed_path(path):
             if scope_type == "websocket":
@@ -95,10 +102,12 @@ def create_app(
 
     job_store = JobStore(db_path=db_path)
     speaker_store = SpeakerProfileStore(voiceprints_dir=resolved_workspace / "voiceprints")
+    secrets_store = RuntimeSecretsStore()
     job_worker = JobWorker(
         store=job_store,
         pipeline=pipeline,
         workspace_dir=resolved_workspace,
+        secrets_store=secrets_store,
     )
     recorder = DualTrackRecorder(
         store=job_store,
@@ -121,7 +130,7 @@ def create_app(
 
     application = FastAPI(
         title="MeetingCore Engine",
-        version="0.4.0",
+        version="0.5.0",
         description="Deterministic local-first core engine for MeetingCore.",
         lifespan=lifespan,
     )
@@ -129,6 +138,7 @@ def create_app(
     application.state.workspace_dir = resolved_workspace
     application.state.job_store = job_store
     application.state.speaker_store = speaker_store
+    application.state.secrets_store = secrets_store
     application.state.job_worker = job_worker
     application.state.recorder = recorder
     application.state.pin_manager = pin_manager
@@ -137,7 +147,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=ALLOWED_ORIGINS,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
     application.add_middleware(LocalhostOnlyMiddleware)
@@ -154,8 +164,17 @@ def create_app(
     @application.get("/api/preflight", response_model=PreflightReport)
     def preflight() -> PreflightReport:
         """Run startup self-check and return hardware/environment diagnostics."""
-        return PreflightChecker(workspace_dir=resolved_workspace).run()
+        return PreflightChecker(
+            workspace_dir=resolved_workspace,
+            secrets_store=secrets_store,
+        ).run()
 
+    application.include_router(
+        create_settings_router(
+            workspace_dir=resolved_workspace,
+            secrets_store=secrets_store,
+        )
+    )
     application.include_router(
         create_jobs_router(
             store=job_store,
@@ -163,6 +182,7 @@ def create_app(
             recorder=recorder,
             recordings_root=recordings_root,
             workspace_dir=resolved_workspace,
+            speaker_store=speaker_store,
         )
     )
     application.include_router(
@@ -176,6 +196,8 @@ def create_app(
             store=job_store,
             workspace_dir=resolved_workspace,
             protocols_dir=project_root / "protocols",
+            secrets_store=secrets_store,
+            speaker_store=speaker_store,
         )
     )
     application.include_router(

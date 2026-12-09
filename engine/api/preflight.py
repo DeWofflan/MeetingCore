@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from engine.audio.hardware import HardwareProfile, HardwareProfiler
+from engine.audio.stt_remote import RuntimeSecretsStore, SttConfigStore
 
 CheckStatus = Literal["ok", "warn", "error"]
 
@@ -37,6 +38,11 @@ class PreflightReport(BaseModel):
     checks: list[PreflightCheckItem]
     hardware: HardwareProfile
     recommendations: list[str] = Field(default_factory=list)
+    active_stt_mode: str = "local"
+    active_stt_provider: str = "faster_whisper"
+    active_stt_model: str = "small"
+    active_stt_engine: str = "local/small"
+    active_stt_summary: str = ""
 
 
 class PreflightChecker:
@@ -48,10 +54,13 @@ class PreflightChecker:
         self,
         workspace_dir: Path | None = None,
         hardware_profiler: HardwareProfiler | None = None,
+        secrets_store: RuntimeSecretsStore | None = None,
     ) -> None:
         project_root = Path(__file__).resolve().parents[2]
         self.workspace_dir = workspace_dir or (project_root / "workspace_data")
         self.hardware_profiler = hardware_profiler or HardwareProfiler()
+        self.secrets_store = secrets_store or RuntimeSecretsStore()
+        self.stt_config_store = SttConfigStore(self.workspace_dir)
 
     def check_python(self) -> PreflightCheckItem:
         """Verify Python runtime is 3.11 or 3.12."""
@@ -254,15 +263,90 @@ class PreflightChecker:
             remediation="NVIDIA GPU hızlandırması için CUDA destekli PyTorch wheel kurun (requirements-ai.txt).",
         )
 
+    def resolve_active_stt_info(
+        self, hardware: HardwareProfile
+    ) -> tuple[str, str, str, str, CheckStatus, str | None]:
+        """Resolve the exact STT engine/model that SequentialLocalAudioPipeline will execute."""
+        stt_cfg = self.stt_config_store.load()
+        has_key = bool(self.secrets_store.get_stt_key(stt_cfg.provider))
+
+        if stt_cfg.mode == "remote_api" and has_key:
+            summary = f"Bulut STT ({stt_cfg.provider} · {stt_cfg.model})"
+            return "remote_api", stt_cfg.provider, stt_cfg.model, summary, "ok", None
+
+        from engine.audio.pipeline_local import SequentialLocalAudioPipeline  # noqa: PLC0415
+
+        probe_pipeline = SequentialLocalAudioPipeline(
+            workspace_dir=self.workspace_dir,
+            hardware_profiler=self.hardware_profiler,
+        )
+        model_name, device, compute_type = probe_pipeline.resolve_local_whisper_config(hardware)
+        summary = f"Yerel STT (faster-whisper · {model_name}, {device}/{compute_type})"
+
+        if stt_cfg.mode == "remote_api" and not has_key:
+            return (
+                "local",
+                "faster_whisper",
+                model_name,
+                f"{summary} — Bulut anahtarı bekleniyor",
+                "warn",
+                f"{stt_cfg.provider} için OS Keychain anahtarı kaydedin veya yerel modu seçin.",
+            )
+        return "local", "faster_whisper", model_name, summary, "ok", None
+
+    def check_stt_profile(
+        self, hardware: HardwareProfile
+    ) -> tuple[PreflightCheckItem, str, str, str, str]:
+        """Verify active STT profile matches the actual runtime pipeline selection."""
+        mode, provider, model_name, summary, status, remediation = self.resolve_active_stt_info(
+            hardware
+        )
+        stt_cfg = self.stt_config_store.load()
+        detail = (
+            f"Sağlayıcı: {provider} | Model: {model_name} | "
+            f"Yerel Yedekleme: {'Açık' if stt_cfg.fallback_to_local else 'Kapalı'}"
+        )
+        item = PreflightCheckItem(
+            id="stt_profile",
+            label="Aktif Ses-Metin (STT) Profili",
+            status=status,
+            summary=summary,
+            detail=detail,
+            remediation=remediation,
+        )
+        return item, mode, provider, model_name, summary
+
     def run(self) -> PreflightReport:
         """Execute all startup self-checks and assemble the report."""
         hardware = self.hardware_profiler.profile()
+        stt_mode, stt_provider, stt_model, stt_summary, stt_status, stt_remediation = (
+            self.resolve_active_stt_info(hardware)
+        )
+        ai_item = self.check_ai_engine()
+        # Keep ai_engine summary/detail consistent with the actually active STT profile
+        if stt_mode == "remote_api":
+            ai_item = ai_item.model_copy(
+                update={
+                    "summary": f"{stt_summary} · Yerel ses profili eşleştirme hazır",
+                    "detail": f"{ai_item.detail or ''} | Aktif STT: {stt_provider}/{stt_model}".strip(" |"),
+                }
+            )
+        else:
+            detail_parts = [p for p in [ai_item.detail, f"Aktif STT: {stt_summary}"] if p]
+            ai_item = ai_item.model_copy(
+                update={
+                    "detail": " | ".join(detail_parts),
+                    "status": "warn" if stt_status == "warn" and ai_item.status == "ok" else ai_item.status,
+                    "remediation": ai_item.remediation or stt_remediation,
+                }
+            )
+
         checks = [
             self.check_python(),
             self.check_ffmpeg(),
             self.check_workspace_permissions(),
             self.check_hardware(hardware),
-            self.check_ai_engine(),
+            ai_item,
         ]
 
         statuses = {item.status for item in checks}
@@ -277,10 +361,19 @@ class PreflightChecker:
             item.remediation for item in checks if item.remediation is not None
         ]
 
+        active_stt_engine = (
+            f"{stt_provider}/{stt_model}" if stt_mode == "remote_api" else f"local/{stt_model}"
+        )
+
         return PreflightReport(
             status=overall,
             timestamp_utc=datetime.now(timezone.utc).isoformat(),
             checks=checks,
             hardware=hardware,
             recommendations=recommendations,
+            active_stt_mode=stt_mode,
+            active_stt_provider=stt_provider,
+            active_stt_model=stt_model,
+            active_stt_engine=active_stt_engine,
+            active_stt_summary=stt_summary,
         )

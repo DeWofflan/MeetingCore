@@ -20,6 +20,14 @@ from engine.analysis.byok_runner import (
 from engine.analysis.schemas import StagingAnalysisPayload
 from engine.analysis.staging_writer import StagingWriter
 from engine.audio.bookmarks import load_job_bookmarks
+from engine.audio.pipeline_local import (
+    TranscriptDocument,
+    apply_repaired_turns,
+    ensure_transcript_turns,
+    save_transcript_atomic,
+)
+from engine.audio.stt_remote import RuntimeSecretsStore, SttConfigStore
+from engine.audio.voiceprint import SpeakerProfileStore
 from engine.mcp.server import format_transcript_lines
 from engine.queue.models import Job, JobStatus
 from engine.queue.store import JobStore
@@ -49,16 +57,33 @@ class ApproveJobRequest(BaseModel):
     auto_git_commit: bool | None = None
 
 
+class RepairTranscriptRequest(BaseModel):
+    """Request payload for optional one-click BYOK contextual transcript repair."""
+
+    provider: ByokProvider = "groq"
+    model: str = "llama-3.3-70b-versatile"
+    base_url: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
+    temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+
+
 def create_analysis_router(
     *,
     store: JobStore,
     workspace_dir: Path,
     protocols_dir: Path | None = None,
+    secrets_store: RuntimeSecretsStore | None = None,
+    speaker_store: SpeakerProfileStore | None = None,
 ) -> APIRouter:
-    """Build the FastAPI router for vault config, staging reads, BYOK analysis, and approval."""
+    """Build the FastAPI router for vault config, staging reads, BYOK analysis, repair, and approval."""
     router = APIRouter(prefix="/api", tags=["vault-and-analysis"])
     config_store = VaultConfigStore(workspace_dir)
     protocol_loader = ProtocolLoader(protocols_dir)
+    stt_config_store = SttConfigStore(workspace_dir)
+    resolved_secrets = secrets_store or RuntimeSecretsStore()
+    resolved_speakers = speaker_store or SpeakerProfileStore(
+        voiceprints_dir=workspace_dir / "voiceprints"
+    )
 
     def _run_byok_background(
         job_id: str,
@@ -167,11 +192,16 @@ def create_analysis_router(
                 detail=f"Analiz için önce ses transkripti üretilmelidir: {job_id}",
             )
 
+        resolved_api_key = (
+            payload.api_key.strip()
+            if payload.api_key and payload.api_key.strip()
+            else resolved_secrets.get_llm_key(payload.provider)
+        )
         byok_cfg = ByokConfig(
             provider=payload.provider,
             model=payload.model,
             base_url=payload.base_url,
-            api_key=payload.api_key,
+            api_key=resolved_api_key,
             temperature=payload.temperature,
         )
         # Validate configuration eagerly before accepting the background job
@@ -195,6 +225,76 @@ def create_analysis_router(
             transcript_path,
             byok_cfg,
         )
+        return updated
+
+    @router.post("/jobs/{job_id}/repair", response_model=TranscriptDocument)
+    def repair_job_transcript(
+        job_id: str,
+        payload: RepairTranscriptRequest,
+    ) -> TranscriptDocument:
+        """Contextually repair STT/phonetic errors in transcript turns via BYOK LLM."""
+        job = store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı: {job_id}")
+
+        transcript_path = workspace_dir / "jobs" / job_id / "transcript.json"
+        if not transcript_path.exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"Onarım için önce ses transkripti üretilmelidir: {job_id}",
+            )
+
+        resolved_api_key = (
+            payload.api_key.strip()
+            if payload.api_key and payload.api_key.strip()
+            else resolved_secrets.get_llm_key(payload.provider)
+        )
+        byok_cfg = ByokConfig(
+            provider=payload.provider,
+            model=payload.model,
+            base_url=payload.base_url,
+            api_key=resolved_api_key,
+            temperature=payload.temperature,
+        )
+        runner = ByokRunner(config=byok_cfg)
+        try:
+            runner._validate_config()
+        except ByokConfigurationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        raw = json.loads(transcript_path.read_text(encoding="utf-8"))
+        doc = ensure_transcript_turns(TranscriptDocument.model_validate(raw))
+        stt_cfg = stt_config_store.load()
+        speaker_names = [p.name for p in resolved_speakers.list_profiles()]
+        for t in doc.turns:
+            if t.speaker and t.speaker not in speaker_names:
+                speaker_names.append(t.speaker)
+
+        approved_context = ""
+        try:
+            adapter = config_store.get_adapter()
+            approved_docs = adapter.read_context(zone=VaultZone.APPROVED.value, max_items=5)
+            approved_context = "\n\n".join(
+                f"### {d.relative_path}\n{d.content[:600]}" for d in approved_docs
+            )
+        except Exception:  # noqa: BLE001
+            approved_context = ""
+
+        try:
+            repaired_turns = runner.repair_transcript(
+                turns=[t.model_dump() for t in doc.turns],
+                vocabulary_prompt=stt_cfg.vocabulary_prompt,
+                speakers=speaker_names,
+                approved_context=approved_context,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Bağlamsal onarım başarısız oldu: {exc}",
+            ) from exc
+
+        updated = apply_repaired_turns(doc, repaired_turns)
+        save_transcript_atomic(transcript_path, updated)
         return updated
 
     @router.post("/jobs/{job_id}/approve", response_model=PromotionResult)

@@ -15,6 +15,12 @@ from engine.adapters.protocol_loader import ProtocolLoader
 from engine.analysis.schemas import GapItem, SelfAuditResult
 from engine.analysis.staging_writer import StagingWriter
 from engine.audio.bookmarks import load_job_bookmarks
+from engine.audio.pipeline_local import (
+    TranscriptDocument,
+    apply_repaired_turns,
+    ensure_transcript_turns,
+    save_transcript_atomic,
+)
 from engine.queue.models import JobStatus
 from engine.queue.store import JobStore
 
@@ -27,10 +33,11 @@ def format_timestamp_mmss(seconds: float) -> str:
 
 
 def format_transcript_lines(raw_transcript: dict[str, Any]) -> str:
-    """Format transcript.json segments into '[MM:SS] Speaker: text' lines."""
-    segments = raw_transcript.get("segments") or []
+    """Format transcript.json turns (or fallback segments) into '[MM:SS] Speaker: text' lines."""
+    turns = raw_transcript.get("turns")
+    items = turns if isinstance(turns, list) and turns else (raw_transcript.get("segments") or [])
     lines: list[str] = []
-    for seg in segments:
+    for seg in items:
         ts = format_timestamp_mmss(float(seg.get("start", 0.0)))
         speaker = str(seg.get("speaker") or "Bilinmeyen Konuşmacı")
         text = str(seg.get("text") or "").strip()
@@ -110,17 +117,60 @@ class MeetingCoreMcpService:
             )
 
         raw = json.loads(transcript_path.read_text(encoding="utf-8"))
-        formatted_text = format_transcript_lines(raw)
+        doc = ensure_transcript_turns(TranscriptDocument.model_validate(raw))
+        doc_dict = doc.model_dump()
+        formatted_text = format_transcript_lines(doc_dict)
         bookmarks = load_job_bookmarks(self.workspace_dir / "recordings", job_id)
         return {
             "job_id": job.id,
             "title": job.title,
             "status": job.status.value,
-            "language": raw.get("language"),
-            "duration_sec": raw.get("duration_sec", job.duration_sec),
+            "language": doc.language,
+            "duration_sec": doc.duration_sec or job.duration_sec,
+            "repaired": doc.repaired,
             "formatted_transcript": formatted_text,
-            "segments": raw.get("segments", []),
+            "turns": doc_dict.get("turns", []),
+            "segments": doc_dict.get("segments", []),
             "bookmarks": bookmarks,
+        }
+
+    def submit_repaired_transcript(
+        self,
+        *,
+        job_id: str,
+        repaired_turns: list[dict[str, Any]] | str,
+    ) -> dict[str, Any]:
+        """Persist contextually repaired turn texts and corrections without touching raw_text."""
+        job = self.job_store.get_job(job_id)
+        if job is None:
+            raise ValueError(f"İş bulunamadı: {job_id}")
+
+        transcript_path = self.workspace_dir / "jobs" / job_id / "transcript.json"
+        if not transcript_path.exists():
+            raise FileNotFoundError(
+                f"Bu iş için henüz transkript üretilmedi: {job_id}"
+            )
+
+        parsed_turns: Any = repaired_turns
+        if isinstance(repaired_turns, str):
+            try:
+                parsed_turns = json.loads(repaired_turns)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"repaired_turns geçerli JSON değil: {exc}") from exc
+        if not isinstance(parsed_turns, list):
+            raise ValueError("repaired_turns bir JSON dizisi (list) olmalıdır.")
+
+        raw = json.loads(transcript_path.read_text(encoding="utf-8"))
+        doc = TranscriptDocument.model_validate(raw)
+        updated = apply_repaired_turns(doc, parsed_turns)
+        save_transcript_atomic(transcript_path, updated)
+
+        corrections_count = sum(len(t.corrections) for t in updated.turns)
+        return {
+            "job_id": job_id,
+            "repaired": updated.repaired,
+            "turns_count": len(updated.turns),
+            "corrections_count": corrections_count,
         }
 
     def get_analysis_protocol(self) -> dict[str, Any]:
@@ -237,6 +287,17 @@ def create_mcp_server(
     ) -> list[dict[str, Any]]:
         """Read-only lookup of documents in 01_Inbox or 03_Approved."""
         return service.read_vault_context(zone=zone, query=query)
+
+    @server.tool()
+    def submit_repaired_transcript(
+        job_id: str,
+        repaired_turns: list[dict[str, Any]] | str,
+    ) -> dict[str, Any]:
+        """Submit contextually repaired turns and corrections while preserving raw_text."""
+        return service.submit_repaired_transcript(
+            job_id=job_id,
+            repaired_turns=repaired_turns,
+        )
 
     @server.tool()
     def submit_staging_analysis(

@@ -14,10 +14,16 @@ from engine.queue.pipeline import (
 from engine.queue.store import JobStore
 
 
-def _default_pipeline(workspace_dir: Path | None = None) -> AudioPipeline:
+def _default_pipeline(
+    workspace_dir: Path | None = None,
+    secrets_store: object | None = None,
+) -> AudioPipeline:
     from engine.audio.pipeline_local import SequentialLocalAudioPipeline  # noqa: PLC0415
 
-    return SequentialLocalAudioPipeline(workspace_dir=workspace_dir)
+    return SequentialLocalAudioPipeline(
+        workspace_dir=workspace_dir,
+        secrets_store=secrets_store,  # type: ignore[arg-type]
+    )
 
 
 class JobWorker:
@@ -29,9 +35,13 @@ class JobWorker:
         pipeline: AudioPipeline | None = None,
         poll_interval_sec: float = 0.5,
         workspace_dir: Path | None = None,
+        secrets_store: object | None = None,
     ) -> None:
         self.store = store
-        self.pipeline = pipeline or _default_pipeline(workspace_dir=workspace_dir)
+        self.pipeline = pipeline or _default_pipeline(
+            workspace_dir=workspace_dir,
+            secrets_store=secrets_store,
+        )
         self.poll_interval_sec = max(0.05, poll_interval_sec)
 
         self._stop_event = threading.Event()
